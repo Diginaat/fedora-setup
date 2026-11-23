@@ -1,0 +1,588 @@
+#!/usr/bin/python3
+"""cursor-shake - make the mouse pointer grow when you shake it, like KDE
+Plasma's "Shake Cursor" effect. For Cinnamon (or any compositing X11 desktop).
+
+The pointer position is sampled about 60 times a second. When it moves back
+and forth quickly, the real cursor is hidden and a large, sharp copy of the
+current cursor (taken from your cursor theme) is drawn in a click-through
+window that follows the pointer. It shrinks back once you stop shaking.
+
+Usage:  cursor-shake           run in the background (started automatically at login)
+        cursor-shake --demo    show the effect once at the pointer, then exit
+
+Settings: ~/.config/cursor-shake.conf (restart cursor-shake after editing)
+"""
+
+import configparser
+import ctypes
+import fcntl
+import math
+import os
+import signal
+import struct
+import sys
+import time
+
+import gi
+
+gi.require_version('Gtk', '3.0')
+gi.require_version('Gdk', '3.0')
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+import cairo  # noqa: E402
+
+DEFAULTS = {
+    'magnification': 3.0,  # largest size, as a multiple of the normal cursor size
+    'step': 1.0,           # size added per detected shake (1x -> 2x -> 3x)
+    'sensitivity': 4.0,    # how shaky the movement must be; lower = triggers more easily
+    'interval': 1.0,       # seconds of movement history that are looked at
+    'min_distance': 100,   # a shake must span at least this many pixels
+    'hold': 0.6,           # seconds the cursor stays big after the last shake
+    'grow_time': 0.15,     # seconds to grow
+    'shrink_time': 0.3,    # seconds to shrink back
+}
+CONFIG_PATH = os.path.join(GLib.get_user_config_dir(), 'cursor-shake.conf')
+
+# Poll intervals in milliseconds.
+POLL_ACTIVE = 8    # cursor is enlarged: follow the pointer smoothly
+POLL_MOVING = 16   # pointer is moving: watch for shakes
+POLL_IDLE = 50     # pointer has been still for a second
+
+BUTTONS = (Gdk.ModifierType.BUTTON1_MASK | Gdk.ModifierType.BUTTON2_MASK
+           | Gdk.ModifierType.BUTTON3_MASK)
+
+
+def log(msg):
+    print(f'cursor-shake: {msg}', file=sys.stderr, flush=True)
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    parser = configparser.ConfigParser()
+    try:
+        parser.read(CONFIG_PATH)
+    except configparser.Error as e:
+        log(f'ignoring unreadable config {CONFIG_PATH}: {e}')
+        return cfg
+    if parser.has_section('cursor-shake'):
+        for key in DEFAULTS:
+            if parser.has_option('cursor-shake', key):
+                try:
+                    cfg[key] = float(parser.get('cursor-shake', key))
+                except ValueError:
+                    log(f'ignoring invalid value for {key!r} in {CONFIG_PATH}')
+    cfg['magnification'] = max(1.0, cfg['magnification'])
+    cfg['step'] = max(0.05, cfg['step'])
+    return cfg
+
+
+# --------------------------------------------------------------------------
+# Shake detection (same approach as KWin's ShakeDetector)
+# --------------------------------------------------------------------------
+
+def _same_sign(a, b):
+    # Zero counts as either sign, so pausing on one axis is not a reversal.
+    return (a >= 0 and b >= 0) or (a <= 0 and b <= 0)
+
+
+class ShakeDetector:
+    """Keeps the turning points of the recent pointer path. A shake is when
+    the path length is many times the diagonal of the area it covers."""
+
+    def __init__(self, interval, sensitivity, min_distance):
+        self.interval = interval
+        self.sensitivity = sensitivity
+        self.min_distance = min_distance
+        self.history = []  # [x, y, t]
+
+    def reset(self):
+        self.history.clear()
+
+    def update(self, x, y, t):
+        h = self.history
+        cut = 0
+        while cut < len(h) and t - h[cut][2] >= self.interval:
+            cut += 1
+        if cut:
+            del h[:cut]
+
+        # Still moving in the same direction: just extend the last segment.
+        if len(h) >= 2:
+            last, prev = h[-1], h[-2]
+            if (_same_sign(last[0] - prev[0], x - last[0])
+                    and _same_sign(last[1] - prev[1], y - last[1])):
+                last[0], last[1], last[2] = x, y, t
+                return False
+        h.append([x, y, t])
+
+        distance = 0.0
+        left = right = h[0][0]
+        top = bottom = h[0][1]
+        for i in range(1, len(h)):
+            distance += math.hypot(h[i][0] - h[i - 1][0], h[i][1] - h[i - 1][1])
+            left, right = min(left, h[i][0]), max(right, h[i][0])
+            top, bottom = min(top, h[i][1]), max(bottom, h[i][1])
+        diagonal = math.hypot(right - left, bottom - top)
+        if diagonal < self.min_distance:
+            return False
+        if distance / diagonal > self.sensitivity:
+            h.clear()
+            return True
+        return False
+
+
+# --------------------------------------------------------------------------
+# X11: hide/show the real cursor and read what it currently looks like
+# --------------------------------------------------------------------------
+
+class XFixesCursorImage(ctypes.Structure):
+    _fields_ = [
+        ('x', ctypes.c_short), ('y', ctypes.c_short),
+        ('width', ctypes.c_ushort), ('height', ctypes.c_ushort),
+        ('xhot', ctypes.c_ushort), ('yhot', ctypes.c_ushort),
+        ('cursor_serial', ctypes.c_ulong),
+        ('pixels', ctypes.POINTER(ctypes.c_ulong)),
+        ('atom', ctypes.c_ulong),
+        ('name', ctypes.c_char_p),
+    ]
+
+
+class XFixes:
+    """A private X connection. If this process dies, the X server shows the
+    cursor again by itself, so the pointer can never stay hidden."""
+
+    def __init__(self):
+        x11 = self.x11 = ctypes.CDLL('libX11.so.6')
+        xf = self.xf = ctypes.CDLL('libXfixes.so.3')
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        x11.XFree.argtypes = [ctypes.c_void_p]
+        intp = ctypes.POINTER(ctypes.c_int)
+        xf.XFixesQueryExtension.argtypes = [ctypes.c_void_p, intp, intp]
+        xf.XFixesQueryVersion.argtypes = [ctypes.c_void_p, intp, intp]
+        xf.XFixesHideCursor.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        xf.XFixesShowCursor.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        xf.XFixesGetCursorImage.argtypes = [ctypes.c_void_p]
+        xf.XFixesGetCursorImage.restype = ctypes.POINTER(XFixesCursorImage)
+
+        self.dpy = x11.XOpenDisplay(None)
+        if not self.dpy:
+            raise RuntimeError('cannot open the X display')
+        self.root = x11.XDefaultRootWindow(self.dpy)
+        a, b = ctypes.c_int(), ctypes.c_int()
+        if not xf.XFixesQueryExtension(self.dpy, ctypes.byref(a), ctypes.byref(b)):
+            raise RuntimeError('the X server has no XFixes extension')
+        xf.XFixesQueryVersion(self.dpy, ctypes.byref(a), ctypes.byref(b))
+        if a.value < 4:
+            raise RuntimeError('XFixes 4 or newer is needed to hide the cursor')
+        self.hidden = False
+
+    def hide(self):
+        if not self.hidden:
+            self.xf.XFixesHideCursor(self.dpy, self.root)
+            self.x11.XFlush(self.dpy)
+            self.hidden = True
+
+    def show(self):
+        if self.hidden:
+            self.xf.XFixesShowCursor(self.dpy, self.root)
+            self.x11.XFlush(self.dpy)
+            self.hidden = False
+
+    def cursor(self):
+        """(serial, name, width, height, xhot, yhot, pixels) of the current cursor."""
+        p = self.xf.XFixesGetCursorImage(self.dpy)
+        if not p:
+            return None
+        try:
+            c = p.contents
+            n = c.width * c.height
+            pixels = c.pixels[:n] if n else []
+            name = c.name.decode('utf-8', 'replace') if c.name else ''
+            return c.cursor_serial, name, c.width, c.height, c.xhot, c.yhot, pixels
+        finally:
+            self.x11.XFree(p)
+
+
+# --------------------------------------------------------------------------
+# Cursor images
+# --------------------------------------------------------------------------
+
+class CursorImage:
+    def __init__(self, pixels, width, height, xhot, yhot, unit):
+        self._pixels = pixels  # keeps the buffer behind the surface alive
+        self.surface = cairo.ImageSurface.create_for_data(
+            pixels, cairo.FORMAT_ARGB32, width, height, width * 4)
+        self.width, self.height = width, height
+        self.xhot, self.yhot = xhot, yhot
+        self.unit = unit  # on-screen pixels per image pixel at normal size
+
+
+def icon_dirs():
+    dirs = [os.path.join(GLib.get_user_data_dir(), 'icons'), os.path.expanduser('~/.icons')]
+    dirs += [os.path.join(d, 'icons') for d in GLib.get_system_data_dirs()]
+    return dirs + ['/usr/share/pixmaps']
+
+
+def theme_inherits(index_path):
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        parser.read(index_path)
+        value = parser.get('Icon Theme', 'Inherits', fallback='')
+    except configparser.Error:
+        return []
+    return [v.strip().strip('"') for v in value.split(',') if v.strip().strip('"')]
+
+
+def find_theme_cursor(theme, name, seen=None):
+    seen = set() if seen is None else seen
+    if theme in seen or len(seen) > 10:
+        return None
+    seen.add(theme)
+    parents = []
+    for base in icon_dirs():
+        tdir = os.path.join(base, theme)
+        path = os.path.join(tdir, 'cursors', name)
+        if os.path.isfile(path):
+            return path
+        if not parents and os.path.isfile(os.path.join(tdir, 'index.theme')):
+            parents = theme_inherits(os.path.join(tdir, 'index.theme'))
+    for parent in parents:
+        found = find_theme_cursor(parent, name, seen)
+        if found:
+            return found
+    return None
+
+
+def load_xcursor(path, want):
+    """First frame of the smallest size >= want (or the largest available)."""
+    try:
+        with open(path, 'rb') as f:
+            data = f.read()
+        magic, header, _version, ntoc = struct.unpack_from('<4sIII', data, 0)
+        if magic != b'Xcur':
+            return None
+        images = []
+        for i in range(ntoc):
+            kind, nominal, pos = struct.unpack_from('<III', data, header + 12 * i)
+            if kind == 0xfffd0002:
+                images.append((nominal, pos))
+        if not images:
+            return None
+        sizes = sorted({n for n, _ in images})
+        size = next((s for s in sizes if s >= want), sizes[-1])
+        pos = next(p for n, p in images if n == size)
+        _h, _t, _n, _v, w, h, xhot, yhot, _delay = struct.unpack_from('<9I', data, pos)
+        pixels = bytearray(data[pos + 36:pos + 36 + w * h * 4])
+        if w == 0 or h == 0 or len(pixels) != w * h * 4:
+            return None
+        return pixels, w, h, xhot, yhot, size
+    except (OSError, struct.error, StopIteration):
+        return None
+
+
+def interface_settings():
+    source = Gio.SettingsSchemaSource.get_default()
+    for schema in ('org.cinnamon.desktop.interface', 'org.gnome.desktop.interface'):
+        if source is not None and source.lookup(schema, True) is not None:
+            return Gio.Settings.new(schema)
+    return None
+
+
+# --------------------------------------------------------------------------
+# The big cursor
+# --------------------------------------------------------------------------
+
+class Overlay(Gtk.Window):
+    """Click-through transparent window that draws the enlarged cursor. The
+    hotspot sits at a fixed point inside it, so growing never shifts the tip."""
+
+    def __init__(self, max_scale):
+        super().__init__(type=Gtk.WindowType.POPUP)
+        self.max_scale = max_scale
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None:
+            self.set_visual(visual)
+        if visual is None or not screen.is_composited():
+            log('warning: no compositor running, the big cursor may show a box around it')
+        self.set_app_paintable(True)
+        self.set_accept_focus(False)
+        self.set_type_hint(Gdk.WindowTypeHint.DND)
+        self.realize()
+        self.input_shape_combine_region(cairo.Region())  # let all clicks through
+        self.connect('draw', self.on_draw)
+        self.image = None
+        self.scale = 1.0
+        self.anchor = (0, 0)
+        self.pos = None
+        self.after_draw = None
+
+    def set_image(self, image):
+        self.image = image
+        f = self.max_scale * image.unit
+        self.anchor = (math.ceil(image.xhot * f) + 1, math.ceil(image.yhot * f) + 1)
+        w = self.anchor[0] + math.ceil((image.width - image.xhot) * f) + 2
+        h = self.anchor[1] + math.ceil((image.height - image.yhot) * f) + 2
+        self.set_size_request(w, h)
+        self.resize(w, h)
+        self.queue_draw()
+
+    def update(self, scale, px, py):
+        pos = (px - self.anchor[0], py - self.anchor[1])
+        if pos != self.pos:
+            self.pos = pos
+            self.move(*pos)
+        if scale != self.scale:
+            self.scale = scale
+            self.queue_draw()
+
+    def on_draw(self, _widget, cr):
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        if self.image is not None:
+            img = self.image
+            f = self.scale * img.unit
+            cr.set_operator(cairo.OPERATOR_OVER)
+            cr.translate(self.anchor[0] - img.xhot * f, self.anchor[1] - img.yhot * f)
+            cr.scale(f, f)
+            cr.set_source_surface(img.surface, 0, 0)
+            cr.get_source().set_filter(cairo.FILTER_GOOD)
+            cr.paint()
+        if self.after_draw is not None:
+            callback, self.after_draw = self.after_draw, None
+            callback()
+        return True
+
+
+class App:
+    def __init__(self, cfg, demo=False):
+        self.cfg = cfg
+        self.demo = demo
+        self.demo_until = 0.0
+        self.x = XFixes()
+        display = Gdk.Display.get_default()
+        self.display = display
+        self.pointer = display.get_default_seat().get_pointer()
+        self.root = Gdk.get_default_root_window()
+        self.settings = interface_settings()
+        if self.settings is not None:
+            self.settings.connect('changed', lambda *_: self.cache.clear())
+        self.cache = {}
+        self.detector = ShakeDetector(cfg['interval'], cfg['sensitivity'], cfg['min_distance'])
+        self.overlay = Overlay(cfg['magnification'])
+        self.image = None
+        self.serial = None
+        self.active = False
+        self.scale = 1.0
+        self.anim = (1.0, 1.0, 0.0, 0.0)  # from, to, start time, duration
+        self.last_shake = 0.0
+        self.last_pos = None
+        self.last_move = 0.0
+        self.last_shape_check = 0.0
+        self.rate = None
+        self.schedule(POLL_MOVING)
+
+    # -- cursor appearance --------------------------------------------------
+
+    def theme_and_size(self):
+        if self.settings is not None:
+            return self.settings.get_string('cursor-theme'), self.settings.get_int('cursor-size') or 24
+        try:
+            size = int(os.environ.get('XCURSOR_SIZE', '24'))
+        except ValueError:
+            size = 24
+        return os.environ.get('XCURSOR_THEME', 'default'), size
+
+    def current_cursor(self, known_serial=None):
+        """(serial, image) for the cursor on screen; image is None if the
+        cursor is invisible (e.g. hidden by a game or video player)."""
+        info = self.x.cursor()
+        if info is None:
+            return None, None
+        serial, name, w, h, xhot, yhot, raw = info
+        if serial == known_serial and self.image is not None:
+            return serial, self.image
+        if not any((v >> 24) & 0xff for v in raw):
+            return serial, None
+        theme, size = self.theme_and_size()
+        sf = max(1, self.display.get_monitor(0).get_scale_factor()) if self.display.get_n_monitors() else 1
+        want = math.ceil(size * sf * self.cfg['magnification'])
+        if name and '/' not in name and not name.startswith('.'):
+            key = (theme, name, size, want)
+            if key not in self.cache:
+                path = find_theme_cursor(theme, name)
+                loaded = load_xcursor(path, want) if path else None
+                self.cache[key] = CursorImage(*loaded[:5], unit=size / loaded[5]) if loaded else None
+            if self.cache[key] is not None:
+                return serial, self.cache[key]
+        # Not from a theme file: scale up what is on screen (a bit softer).
+        pixels = bytearray(struct.pack(f'<{w * h}I', *(v & 0xffffffff for v in raw)))
+        return serial, CursorImage(pixels, w, h, xhot, yhot, unit=1 / sf)
+
+    # -- animation ----------------------------------------------------------
+
+    def animate_to(self, target, duration, now):
+        self.anim = (self.scale, target, now, duration)
+
+    def anim_value(self, now):
+        a, b, t0, d = self.anim
+        p = 1.0 if d <= 0 else min(1.0, (now - t0) / d)
+        e = 1 - (1 - p) ** 3 if b >= a else p * p * (3 - 2 * p)
+        return a + (b - a) * e, p >= 1.0
+
+    def on_shake(self, now):
+        if not self.active:
+            serial, image = self.current_cursor()
+            if image is None:
+                return
+            self.serial, self.image = serial, image
+            self.activate(now)
+        self.last_shake = now
+        target = min(self.cfg['magnification'], max(self.scale, self.anim[1]) + self.cfg['step'])
+        self.animate_to(target, self.cfg['grow_time'], now)
+
+    def activate(self, now):
+        self.active = True
+        self.scale = 1.0
+        self.anim = (1.0, 1.0, now, 0.0)
+        self.last_shape_check = now
+        _w, px, py, _m = self.root.get_device_position(self.pointer)
+        self.overlay.set_image(self.image)
+        self.overlay.scale = 1.0
+        self.overlay.update(1.0, px, py)
+        self.overlay.after_draw = self.x.hide  # hide the real one once ours is drawn
+        self.overlay.show()
+        gdk_window = self.overlay.get_window()
+        if gdk_window is not None:
+            gdk_window.raise_()
+
+    def deactivate(self):
+        self.overlay.after_draw = None
+        self.overlay.hide()
+        self.x.show()
+        self.active = False
+        self.scale = 1.0
+        self.anim = (1.0, 1.0, 0.0, 0.0)
+        self.detector.reset()
+        if self.demo:
+            Gtk.main_quit()
+
+    def update_active(self, now, px, py):
+        if now - self.last_shape_check >= 0.1:  # follow shape changes (arrow -> text beam ...)
+            self.last_shape_check = now
+            serial, image = self.current_cursor(self.serial)
+            if image is None:
+                self.deactivate()
+                return
+            if image is not self.image:
+                self.serial, self.image = serial, image
+                self.overlay.set_image(image)
+        if (self.anim[1] > 1.0 and now - self.last_shake > self.cfg['hold']
+                and now >= self.demo_until):
+            self.animate_to(1.0, self.cfg['shrink_time'], now)
+        self.scale, done = self.anim_value(now)
+        if done and self.anim[1] <= 1.0:
+            self.deactivate()
+            return
+        self.overlay.update(self.scale, px, py)
+
+    # -- main loop ----------------------------------------------------------
+
+    def schedule(self, rate):
+        self.rate = rate
+        GLib.timeout_add(rate, self.tick, priority=GLib.PRIORITY_HIGH)
+
+    def tick(self):
+        now = time.monotonic()
+        _w, px, py, mask = self.root.get_device_position(self.pointer)
+        if (px, py) != self.last_pos:
+            self.last_pos = (px, py)
+            self.last_move = now
+            if mask & BUTTONS:  # dragging, drawing, gaming: never enlarge
+                self.detector.reset()
+            elif self.detector.update(px, py, now):
+                self.on_shake(now)
+        if self.active:
+            self.update_active(now, px, py)
+        if self.active:
+            rate = POLL_ACTIVE
+        elif now - self.last_move < 1.0:
+            rate = POLL_MOVING
+        else:
+            rate = POLL_IDLE
+        if rate != self.rate:
+            self.schedule(rate)
+            return False
+        return True
+
+    def start_demo(self):
+        def grow(remaining):
+            now = time.monotonic()
+            self.demo_until = now + 1.5
+            self.on_shake(now)
+            if not self.active:  # cursor invisible right now
+                Gtk.main_quit()
+                return False
+            if remaining > 1:
+                GLib.timeout_add(200, grow, remaining - 1)
+            return False
+        steps = max(1, math.ceil((self.cfg['magnification'] - 1) / self.cfg['step']))
+        GLib.timeout_add(100, grow, steps)
+
+
+def single_instance_lock():
+    path = os.path.join(GLib.get_user_runtime_dir(), 'cursor-shake.lock')
+    handle = open(path, 'w')
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
+
+
+def main(argv):
+    if '-h' in argv or '--help' in argv:
+        print(__doc__.strip())
+        return 0
+    demo = '--demo' in argv
+    if os.environ.get('XDG_SESSION_TYPE') == 'wayland':
+        log('this only works in an X11 session')
+        return 1
+    if Gdk.Display.get_default() is None:
+        log('no X display available')
+        return 1
+    lock = None
+    if not demo:
+        lock = single_instance_lock()
+        if lock is None:
+            log('already running')
+            return 0
+    try:
+        app = App(load_config(), demo=demo)
+    except (OSError, RuntimeError) as e:
+        log(str(e))
+        return 1
+    try:
+        gi.require_version('GLibUnix', '2.0')
+        from gi.repository import GLibUnix
+        signal_add = GLibUnix.signal_add
+    except (ImportError, ValueError):
+        signal_add = GLib.unix_signal_add
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal_add(GLib.PRIORITY_DEFAULT, sig, lambda *_: Gtk.main_quit() or False)
+    if demo:
+        app.start_demo()
+    try:
+        Gtk.main()
+    finally:
+        app.x.show()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

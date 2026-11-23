@@ -1,0 +1,3 @@
+# Offline copy of the cursor theme (setup.sh downloads it otherwise)
+files/*.tar.xz
+__pycache__/
