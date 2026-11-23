@@ -16,6 +16,7 @@ Settings: ~/.config/cursor-shake.conf (restart cursor-shake after editing)
 import configparser
 import ctypes
 import fcntl
+import hashlib
 import math
 import os
 import signal
@@ -283,6 +284,61 @@ def load_xcursor(path, want):
         return None
 
 
+def theme_cursor_dirs(theme, seen=None):
+    """Every 'cursors' folder of a theme and the themes it inherits from."""
+    seen = set() if seen is None else seen
+    if theme in seen or len(seen) > 10:
+        return []
+    seen.add(theme)
+    dirs, parents = [], []
+    for base in icon_dirs():
+        tdir = os.path.join(base, theme)
+        if os.path.isdir(os.path.join(tdir, 'cursors')):
+            dirs.append(os.path.join(tdir, 'cursors'))
+        if not parents and os.path.isfile(os.path.join(tdir, 'index.theme')):
+            parents = theme_inherits(os.path.join(tdir, 'index.theme'))
+    for parent in parents:
+        dirs += theme_cursor_dirs(parent, seen)
+    return dirs
+
+
+def image_key(w, h, xhot, yhot, pixels):
+    return w, h, xhot, yhot, hashlib.blake2b(pixels, digest_size=16).digest()
+
+
+def index_theme(theme):
+    """{image_key: (cursor name, nominal size)} for every image in the theme.
+    Lets us recognise cursors that reach the screen without a name (the bare
+    desktop background on a monitor without desktop icons, some apps)."""
+    index, done = {}, set()
+    for cdir in theme_cursor_dirs(theme):
+        try:
+            names = sorted(os.listdir(cdir))
+        except OSError:
+            continue
+        for name in names:
+            real = os.path.realpath(os.path.join(cdir, name))
+            if real in done or not os.path.isfile(real):
+                continue
+            done.add(real)
+            try:
+                with open(real, 'rb') as f:
+                    data = f.read()
+                magic, header, _version, ntoc = struct.unpack_from('<4sIII', data, 0)
+                if magic != b'Xcur':
+                    continue
+                for i in range(ntoc):
+                    kind, nominal, pos = struct.unpack_from('<III', data, header + 12 * i)
+                    if kind != 0xfffd0002:
+                        continue
+                    _h, _t, _n, _v, w, h, xhot, yhot, _delay = struct.unpack_from('<9I', data, pos)
+                    key = image_key(w, h, xhot, yhot, data[pos + 36:pos + 36 + w * h * 4])
+                    index.setdefault(key, (name, nominal))
+            except (OSError, struct.error):
+                continue
+    return index
+
+
 def interface_settings():
     source = Gio.SettingsSchemaSource.get_default()
     for schema in ('org.cinnamon.desktop.interface', 'org.gnome.desktop.interface'):
@@ -370,8 +426,9 @@ class App:
         self.root = Gdk.get_default_root_window()
         self.settings = interface_settings()
         if self.settings is not None:
-            self.settings.connect('changed', lambda *_: self.cache.clear())
+            self.settings.connect('changed', lambda *_: (self.cache.clear(), self.index.clear()))
         self.cache = {}
+        self.index = {}  # theme -> index_theme(theme), built on first use
         self.detector = ShakeDetector(cfg['interval'], cfg['sensitivity'], cfg['min_distance'])
         self.overlay = Overlay(cfg['magnification'])
         self.image = None
@@ -411,17 +468,32 @@ class App:
         theme, size = self.theme_and_size()
         sf = max(1, self.display.get_monitor(0).get_scale_factor()) if self.display.get_n_monitors() else 1
         want = math.ceil(size * sf * self.cfg['magnification'])
+        image = None
         if name and '/' not in name and not name.startswith('.'):
-            key = (theme, name, size, want)
-            if key not in self.cache:
-                path = find_theme_cursor(theme, name)
-                loaded = load_xcursor(path, want) if path else None
-                self.cache[key] = CursorImage(*loaded[:5], unit=size / loaded[5]) if loaded else None
-            if self.cache[key] is not None:
-                return serial, self.cache[key]
-        # Not from a theme file: scale up what is on screen (a bit softer).
+            image = self.theme_image(theme, name, size, want)
         pixels = bytearray(struct.pack(f'<{w * h}I', *(v & 0xffffffff for v in raw)))
+        if image is None:
+            # No (known) name, e.g. the bare desktop on a monitor without desktop
+            # icons: recognise the image by comparing it with the theme's cursors.
+            if theme not in self.index:
+                self.index[theme] = index_theme(theme)
+            match = self.index[theme].get(image_key(w, h, xhot, yhot, bytes(pixels)))
+            if match:
+                found, shown = match
+                image = self.theme_image(theme, found, shown, math.ceil(shown * self.cfg['magnification']))
+        if image is not None:
+            return serial, image
+        # Not from a theme file: scale up what is on screen (a bit softer).
         return serial, CursorImage(pixels, w, h, xhot, yhot, unit=1 / sf)
+
+    def theme_image(self, theme, name, shown, want):
+        """Sharp large image of a theme cursor that is shown at `shown` pixels."""
+        key = (theme, name, shown, want)
+        if key not in self.cache:
+            path = find_theme_cursor(theme, name)
+            loaded = load_xcursor(path, want) if path else None
+            self.cache[key] = CursorImage(*loaded[:5], unit=shown / loaded[5]) if loaded else None
+        return self.cache[key]
 
     # -- animation ----------------------------------------------------------
 
