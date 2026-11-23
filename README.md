@@ -33,6 +33,10 @@ with an **AMD Ryzen CPU** and an **NVIDIA GPU**. It works with any number of mon
   The more you keep moving, the bigger it gets (up to 8×). It shrinks back when you hold the
   mouse still or click. It stays sharp at any size (shadow included) because it draws from the
   same vector drawings. Settings are in `~/.config/cursor-shake.conf`.
+- **Screenshots with [Flameshot](https://flameshot.org) on the Print key:** press Print, drag
+  over any area on any monitor, let go. The screenshot is copied to the clipboard and saved in
+  `~/Pictures/Screenshots` at the same time. Flameshot runs in the tray from login, which keeps
+  the image on the clipboard. Shift+Print stays Cinnamon's own "save an area" shortcut.
 - Num Lock on, event sounds off, power button shuts down
 - Fullscreen games bypass the compositor
 - **A taskbar on every monitor.** The main monitor gets the full taskbar and the others get
