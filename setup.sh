@@ -13,7 +13,7 @@
 #    desktop: Mint-Y-Dark-Orange theme, Mint-Y-Yaru icons, Bibata cursor with drop shadow, shake-to-grow
 #             cursor (grows up to 8x, sharp), Num Lock on, no event sounds, power button = shut down,
 #             a taskbar on EVERY monitor, each showing the apps from all monitors,
-#             Flameshot on Print: select any area -> copied to clipboard AND saved
+#             Print key like Windows 11: select any area -> copied to clipboard AND saved
 #
 #  HOW TO USE
 #    0. In the BIOS: turn Secure Boot OFF (the CachyOS kernel and NVIDIA driver are unsigned).
@@ -143,7 +143,7 @@ system_setup() {
 
   step "Apps and tools"
   local apps=(rpmfusion-free-appstream-data rpmfusion-nonfree-appstream-data
-              steam lutris discord gamemode mangohud brave-origin flameshot
+              steam lutris discord gamemode mangohud brave-origin
               tuned tuned-ppd mint-y-theme mint-y-icons python3-gobject python3-cairo librsvg2 libXfixes)
   sudo dnf -y install --skip-unavailable "${apps[@]}" || warn "some apps failed to install"
   local p
@@ -363,9 +363,9 @@ EOF
 # ==========================================================================================
 desktop_setup() {
   step "Desktop: theme, icons, sounds"
-  if ! rpm -q mint-y-theme mint-y-icons python3-gobject python3-cairo librsvg2 libXfixes flameshot &>/dev/null; then
+  if ! rpm -q mint-y-theme mint-y-icons python3-gobject python3-cairo librsvg2 libXfixes libnotify &>/dev/null; then
     need_sudo
-    sudo dnf -y install mint-y-theme mint-y-icons python3-gobject python3-cairo librsvg2 libXfixes flameshot &>/dev/null
+    sudo dnf -y install mint-y-theme mint-y-icons python3-gobject python3-cairo librsvg2 libXfixes libnotify &>/dev/null
   fi
   gset org.cinnamon.theme name 'Mint-Y-Dark-Orange'
   gset org.cinnamon.desktop.interface gtk-theme 'Mint-Y-Dark-Orange'
@@ -457,44 +457,17 @@ EOF
     warn "files/cursor-shake is missing: shake-cursor skipped"
   fi
 
-  step "Screenshots: Flameshot on Print (select an area: it is copied AND saved)"
-  if command -v flameshot &>/dev/null; then
-    mkdir -p ~/Pictures/Screenshots ~/.config/flameshot ~/.config/autostart
-    # Settings checked with "flameshot config --check". autoCloseIdleDaemon=false keeps the tray
-    # app running, which keeps the screenshot on the clipboard after the capture closes.
-    if [[ ! -f ~/.config/flameshot/flameshot.ini ]]; then
-      cat > ~/.config/flameshot/flameshot.ini <<EOF
-[General]
-savePath=$HOME/Pictures/Screenshots
-savePathFixed=true
-filenamePattern=%F_%H-%M-%S
-showHelp=false
-showStartupLaunchMessage=false
-showDesktopNotification=true
-startupLaunch=true
-autoCloseIdleDaemon=false
-uiColor=#ffd29a
-contrastUiColor=#c79057
-contrastOpacity=188
-EOF
-    fi
-    cat > ~/.config/autostart/Flameshot.desktop <<'EOF'
-[Desktop Entry]
-Name=flameshot
-Icon=flameshot
-Exec=flameshot
-Terminal=false
-Type=Application
-X-GNOME-Autostart-enabled=true
-EOF
-    # Print: select any area on any monitor. Cinnamon's own full-screen shortcut on Print
-    # steps aside; Shift+Print stays Cinnamon's "save an area" (its default).
-    # Reuses an existing Flameshot shortcut slot when run again.
+  step "Screenshots: Print = select any area -> copied AND saved (like Windows 11)"
+  if [[ -f $FILES/screen-snip ]]; then
+    install -Dm755 "$FILES/screen-snip" ~/.local/bin/screen-snip
+    # Print: the screen freezes and darkens on every monitor, drag anywhere, let go.
+    # Cinnamon's own full-screen shortcut on Print steps aside; Shift+Print stays Cinnamon's
+    # "save an area". Reuses the same shortcut slot when run again.
     local kb=org.cinnamon.desktop.keybindings list slot="" c i=0
     list=$(gsettings get $kb custom-list)
     for c in $(grep -o 'custom[0-9]*' <<< "$list"); do
       gsettings get "$kb.custom-keybinding:/org/cinnamon/desktop/keybindings/custom-keybindings/$c/" command \
-        | grep -q 'flameshot gui' && slot=$c
+        | grep -qE 'screen-snip|flameshot gui' && slot=$c
     done
     if [[ -z $slot ]]; then
       while grep -q "'custom$i'" <<< "$list"; do i=$((i + 1)); done
@@ -502,20 +475,20 @@ EOF
     fi
     local path="$kb.custom-keybinding:/org/cinnamon/desktop/keybindings/custom-keybindings/$slot/"
     gsettings set $kb.media-keys screenshot "[]"
-    gsettings reset $kb.media-keys area-screenshot
-    gsettings set "$path" name 'Flameshot: select area (copy + save)'
-    gsettings set "$path" command "flameshot gui --clipboard --path $HOME/Pictures/Screenshots --accept-on-select"
+    [[ $(gsettings get $kb.media-keys area-screenshot) == "@as []" ]] && gsettings reset $kb.media-keys area-screenshot
+    gsettings set "$path" name 'Screenshot: select an area (copy + save)'
+    gsettings set "$path" command "$HOME/.local/bin/screen-snip"
     gsettings set "$path" binding "['Print']"
     if ! grep -q "'$slot'" <<< "$list"; then
       if [[ $list == *"[]"* ]]; then list="['$slot']"; else list="${list%]}, '$slot']"; fi
-      gsettings set $kb custom-list "$list"
     fi
-    if $IN_CINNAMON && ! pgrep -x flameshot >/dev/null; then
-      setsid flameshot &>/dev/null < /dev/null &
-    fi
+    # Cinnamon only re-reads custom shortcuts when this list changes: clear it, then set it,
+    # so the new key works right away.
+    gsettings set $kb custom-list "[]"
+    gsettings set $kb custom-list "$list"
     ok "Print: select an area -> copied to the clipboard and saved in ~/Pictures/Screenshots"
   else
-    warn "Flameshot is not installed: screenshot shortcut skipped"
+    warn "files/screen-snip is missing: screenshot shortcut skipped"
   fi
 
   step "Start at login"
