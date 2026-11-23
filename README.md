@@ -25,7 +25,11 @@ with an **AMD Ryzen CPU** and an **NVIDIA GPU**. It works with any number of mon
 - Mint-Y-Dark-Orange theme, Mint-Y-Yaru icons, dark mode
 - [Bibata Modern Classic](https://github.com/ful1e5/Bibata_Cursor) cursor (downloaded from the
   official v2.0.7 release, checksum-verified)
-- `cursor-shake`: shake the mouse and the pointer grows so you can find it
+- `cursor-shake`: shake the mouse and the pointer grows so you can find it, like KDE Plasma.
+  The more you keep moving, the bigger it gets (up to 8×). It shrinks back when you hold the
+  mouse still or click. It stays sharp at any size: it draws from Bibata's original vector
+  images (downloaded from the v2.0.7 source, checksum-verified). Settings are in
+  `~/.config/cursor-shake.conf`.
 - Num Lock on, event sounds off, power button shuts down
 - Fullscreen games bypass the compositor
 - **A taskbar on every monitor.** The main monitor gets the full taskbar and the others get

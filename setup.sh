@@ -11,7 +11,7 @@
 #             kernel options, memory/disk/CPU/GPU tuning, "Performance" power profile,
 #             Steam, Lutris, Discord, Brave, GameMode, MangoHud, Claude Code
 #    desktop: Mint-Y-Dark-Orange theme, Mint-Y-Yaru icons, Bibata cursor, shake-to-grow
-#             cursor, Num Lock on, no event sounds, power button = shut down,
+#             cursor (grows up to 8x, sharp), Num Lock on, no event sounds, power button = shut down,
 #             a taskbar on EVERY monitor, each showing the apps from all monitors
 #
 #  HOW TO USE
@@ -143,7 +143,7 @@ system_setup() {
   step "Apps and tools"
   local apps=(rpmfusion-free-appstream-data rpmfusion-nonfree-appstream-data
               steam lutris discord gamemode mangohud brave-origin
-              tuned tuned-ppd mint-y-theme mint-y-icons python3-gobject python3-cairo libXfixes)
+              tuned tuned-ppd mint-y-theme mint-y-icons python3-gobject python3-cairo librsvg2 libXfixes)
   sudo dnf -y install --skip-unavailable "${apps[@]}" || warn "some apps failed to install"
   local p
   for p in steam lutris discord gamemode mangohud brave-origin; do
@@ -362,9 +362,9 @@ EOF
 # ==========================================================================================
 desktop_setup() {
   step "Desktop: theme, icons, sounds"
-  if ! rpm -q mint-y-theme mint-y-icons python3-gobject python3-cairo libXfixes &>/dev/null; then
+  if ! rpm -q mint-y-theme mint-y-icons python3-gobject python3-cairo librsvg2 libXfixes &>/dev/null; then
     need_sudo
-    sudo dnf -y install mint-y-theme mint-y-icons python3-gobject python3-cairo libXfixes &>/dev/null
+    sudo dnf -y install mint-y-theme mint-y-icons python3-gobject python3-cairo librsvg2 libXfixes &>/dev/null
   fi
   gset org.cinnamon.theme name 'Mint-Y-Dark-Orange'
   gset org.cinnamon.desktop.interface gtk-theme 'Mint-Y-Dark-Orange'
@@ -410,6 +410,24 @@ desktop_setup() {
     mkdir -p ~/.local/bin ~/.config/autostart
     install -m 755 "$FILES/cursor-shake" ~/.local/bin/cursor-shake
     [[ -f ~/.config/cursor-shake.conf ]] || cp "$FILES/cursor-shake.conf" ~/.config/cursor-shake.conf
+    # Vector drawings of the Bibata cursors, so the shaken cursor stays crisp even at 8x.
+    # Made from the official Bibata v2.0.7 source (GPL-3.0); only the SVGs and hotspots are kept.
+    local src_url=https://github.com/ful1e5/Bibata_Cursor/archive/refs/tags/v2.0.7.tar.gz
+    local src_sha=1f21e5cade53d668476f973bd8ec827882a0e32c38e0e766abf007f8b3b46313
+    local svgdir=~/.local/share/cursor-shake/Bibata-Modern-Classic srcdir
+    if [[ -f $svgdir/hotspots.json ]]; then
+      ok "sharp big-cursor drawings already installed"
+    else
+      srcdir=$(mktemp -d)
+      if curl -fsSL -o "$srcdir/src.tar.gz" "$src_url" \
+         && echo "$src_sha  $srcdir/src.tar.gz" | sha256sum -c --quiet &>/dev/null \
+         && python3 -I "$FILES/prepare-bibata-svgs.py" "$srcdir/src.tar.gz" "$svgdir" >/dev/null; then
+        ok "sharp big-cursor drawings"
+      else
+        warn "could not get the Bibata source drawings: the big cursor uses the 96 px images (a bit softer)"
+      fi
+      rm -rf "$srcdir"
+    fi
     cat > ~/.config/autostart/cursor-shake.desktop <<EOF
 [Desktop Entry]
 Type=Application
@@ -422,7 +440,8 @@ NoDisplay=false
 X-GNOME-Autostart-enabled=true
 X-GNOME-Autostart-Delay=2
 EOF
-    if $IN_CINNAMON && ! pgrep -f "$HOME/.local/bin/cursor-shake" >/dev/null; then
+    if $IN_CINNAMON; then  # (re)start it so the installed version runs now
+      pkill -f "$HOME/.local/bin/cursor-shake" 2>/dev/null && sleep 1
       setsid "$HOME/.local/bin/cursor-shake" &>/dev/null < /dev/null &
     fi
     ok "shake-cursor installed (starts at every login, settings: ~/.config/cursor-shake.conf)"

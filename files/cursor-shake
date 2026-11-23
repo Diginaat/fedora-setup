@@ -5,7 +5,13 @@ Plasma's "Shake Cursor" effect. For Cinnamon (or any compositing X11 desktop).
 The pointer position is sampled about 60 times a second. When it moves back
 and forth quickly, the real cursor is hidden and a large, sharp copy of the
 current cursor (taken from your cursor theme) is drawn in a click-through
-window that follows the pointer. It shrinks back once you stop shaking.
+window that follows the pointer. The more you keep moving, the bigger it
+gets (up to 8x by default). It shrinks back when you hold the mouse still
+or click.
+
+Sharp at any size: if ~/.local/share/cursor-shake/<theme>/<cursor>.svg exists
+(made by prepare-bibata-svgs.py for Bibata), the cursor is drawn from that
+vector image. Otherwise the theme's largest bitmap is used.
 
 Usage:  cursor-shake           run in the background (started automatically at login)
         cursor-shake --demo    show the effect once at the pointer, then exit
@@ -17,6 +23,7 @@ import configparser
 import ctypes
 import fcntl
 import hashlib
+import json
 import math
 import os
 import signal
@@ -30,18 +37,25 @@ gi.require_version('Gtk', '3.0')
 gi.require_version('Gdk', '3.0')
 from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 import cairo  # noqa: E402
+try:
+    gi.require_version('Rsvg', '2.0')
+    from gi.repository import Rsvg  # noqa: E402
+except (ImportError, ValueError):
+    Rsvg = None
 
 DEFAULTS = {
-    'magnification': 3.0,  # largest size, as a multiple of the normal cursor size
-    'step': 1.0,           # size added per detected shake (1x -> 2x -> 3x)
+    'magnification': 8.0,  # largest size, as a multiple of the normal cursor size
+    'step': 0.5,           # size added when a shake is detected
+    'growth': 3.0,         # size added per 1000 pixels you move while it is enlarged
     'sensitivity': 4.0,    # how shaky the movement must be; lower = triggers more easily
     'interval': 1.0,       # seconds of movement history that are looked at
     'min_distance': 100,   # a shake must span at least this many pixels
-    'hold': 0.6,           # seconds the cursor stays big after the last shake
-    'grow_time': 0.15,     # seconds to grow
-    'shrink_time': 0.3,    # seconds to shrink back
+    'hold': 0.6,           # seconds the mouse must be still before the cursor shrinks
+    'grow_time': 0.15,     # how smoothly it follows growth (seconds)
+    'shrink_time': 0.35,   # seconds to shrink back
 }
 CONFIG_PATH = os.path.join(GLib.get_user_config_dir(), 'cursor-shake.conf')
+SVG_DIR = os.path.join(GLib.get_user_data_dir(), 'cursor-shake')
 
 # Poll intervals in milliseconds.
 POLL_ACTIVE = 8    # cursor is enlarged: follow the pointer smoothly
@@ -73,6 +87,7 @@ def load_config():
                     log(f'ignoring invalid value for {key!r} in {CONFIG_PATH}')
     cfg['magnification'] = max(1.0, cfg['magnification'])
     cfg['step'] = max(0.05, cfg['step'])
+    cfg['growth'] = max(0.0, cfg['growth'])
     return cfg
 
 
@@ -212,9 +227,9 @@ class XFixes:
 # --------------------------------------------------------------------------
 
 class CursorImage:
-    def __init__(self, pixels, width, height, xhot, yhot, unit):
+    def __init__(self, pixels, width, height, xhot, yhot, unit, surface=None):
         self._pixels = pixels  # keeps the buffer behind the surface alive
-        self.surface = cairo.ImageSurface.create_for_data(
+        self.surface = surface or cairo.ImageSurface.create_for_data(
             pixels, cairo.FORMAT_ARGB32, width, height, width * 4)
         self.width, self.height = width, height
         self.xhot, self.yhot = xhot, yhot
@@ -282,6 +297,41 @@ def load_xcursor(path, want):
         return pixels, w, h, xhot, yhot, size
     except (OSError, struct.error, StopIteration):
         return None
+
+
+_svg_hotspots = {}
+
+
+def load_svg_cursor(theme, name, size):
+    """Draw ~/.local/share/cursor-shake/<theme>/<name>.svg at size x size pixels.
+    Returns (surface, xhot, yhot) or None if there is no vector image."""
+    folder = os.path.join(SVG_DIR, theme)
+    path = os.path.join(folder, name + '.svg')
+    if Rsvg is None or not os.path.isfile(path):
+        return None
+    if folder not in _svg_hotspots:
+        try:
+            with open(os.path.join(folder, 'hotspots.json'), encoding='utf-8') as f:
+                _svg_hotspots[folder] = json.load(f)
+        except (OSError, ValueError):
+            _svg_hotspots[folder] = {}
+    info = _svg_hotspots[folder]
+    hot = info.get('hotspots', {}).get(name)
+    canvas = float(info.get('canvas', 256))
+    if hot is None:
+        return None
+    try:
+        handle = Rsvg.Handle.new_from_file(path)
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+        viewport = Rsvg.Rectangle()
+        viewport.x, viewport.y, viewport.width, viewport.height = 0, 0, size, size
+        handle.render_document(cairo.Context(surface), viewport)
+    except GLib.Error as e:
+        log(f'cannot draw {path}: {e.message}')
+        return None
+    surface.flush()
+    f = size / canvas
+    return surface, min(size - 1, round(hot[0] * f)), min(size - 1, round(hot[1] * f))
 
 
 def theme_cursor_dirs(theme, seen=None):
@@ -434,9 +484,12 @@ class App:
         self.image = None
         self.serial = None
         self.active = False
-        self.scale = 1.0
-        self.anim = (1.0, 1.0, 0.0, 0.0)  # from, to, start time, duration
-        self.last_shake = 0.0
+        self.scale = 1.0        # size shown now
+        self.target = 1.0       # size it is growing towards
+        self.shrinking = None   # (start size, start time) while shrinking back
+        self.clicked = False    # a button was pressed while enlarged
+        self.last_frame = 0.0
+        self.last_shake = 0.0   # last time it was told to stay big (shake or movement)
         self.last_pos = None
         self.last_move = 0.0
         self.last_shape_check = 0.0
@@ -491,20 +544,35 @@ class App:
         key = (theme, name, shown, want)
         if key not in self.cache:
             path = find_theme_cursor(theme, name)
-            loaded = load_xcursor(path, want) if path else None
-            self.cache[key] = CursorImage(*loaded[:5], unit=shown / loaded[5]) if loaded else None
+            image = None
+            # Vector image first (sharp at any size); 'arrow' etc. are links to 'left_ptr'
+            for svg_name in dict.fromkeys([name] + ([os.path.basename(os.path.realpath(path))] if path else [])):
+                drawn = load_svg_cursor(theme, svg_name, want)
+                if drawn:
+                    surface, xhot, yhot = drawn
+                    image = CursorImage(None, want, want, xhot, yhot, unit=shown / want, surface=surface)
+                    break
+            if image is None and path:
+                loaded = load_xcursor(path, want)
+                image = CursorImage(*loaded[:5], unit=shown / loaded[5]) if loaded else None
+            self.cache[key] = image
         return self.cache[key]
 
-    # -- animation ----------------------------------------------------------
+    # -- size ---------------------------------------------------------------
 
-    def animate_to(self, target, duration, now):
-        self.anim = (self.scale, target, now, duration)
+    def grow(self, amount, now):
+        """Make the cursor bigger and keep it big a while longer."""
+        if self.clicked:  # you clicked: it is shrinking away, don't regrow
+            return
+        self.last_shake = now
+        if self.shrinking is not None:  # moving again while shrinking: grow from here
+            self.shrinking = None
+            self.target = self.scale
+        self.target = min(self.cfg['magnification'], max(self.target, self.scale) + amount)
 
-    def anim_value(self, now):
-        a, b, t0, d = self.anim
-        p = 1.0 if d <= 0 else min(1.0, (now - t0) / d)
-        e = 1 - (1 - p) ** 3 if b >= a else p * p * (3 - 2 * p)
-        return a + (b - a) * e, p >= 1.0
+    def shrink(self, now):
+        if self.shrinking is None:
+            self.shrinking = (self.scale, now)
 
     def on_shake(self, now):
         if not self.active:
@@ -513,14 +581,14 @@ class App:
                 return
             self.serial, self.image = serial, image
             self.activate(now)
-        self.last_shake = now
-        target = min(self.cfg['magnification'], max(self.scale, self.anim[1]) + self.cfg['step'])
-        self.animate_to(target, self.cfg['grow_time'], now)
+        self.grow(self.cfg['step'], now)
 
     def activate(self, now):
         self.active = True
-        self.scale = 1.0
-        self.anim = (1.0, 1.0, now, 0.0)
+        self.scale = self.target = 1.0
+        self.shrinking = None
+        self.clicked = False
+        self.last_frame = now
         self.last_shape_check = now
         _w, px, py, _m = self.root.get_device_position(self.pointer)
         self.overlay.set_image(self.image)
@@ -537,8 +605,9 @@ class App:
         self.overlay.hide()
         self.x.show()
         self.active = False
-        self.scale = 1.0
-        self.anim = (1.0, 1.0, 0.0, 0.0)
+        self.scale = self.target = 1.0
+        self.shrinking = None
+        self.clicked = False
         self.detector.reset()
         if self.demo:
             Gtk.main_quit()
@@ -553,13 +622,21 @@ class App:
             if image is not self.image:
                 self.serial, self.image = serial, image
                 self.overlay.set_image(image)
-        if (self.anim[1] > 1.0 and now - self.last_shake > self.cfg['hold']
+        dt, self.last_frame = now - self.last_frame, now
+        if (self.shrinking is None and now - self.last_shake > self.cfg['hold']
                 and now >= self.demo_until):
-            self.animate_to(1.0, self.cfg['shrink_time'], now)
-        self.scale, done = self.anim_value(now)
-        if done and self.anim[1] <= 1.0:
-            self.deactivate()
-            return
+            self.shrink(now)  # mouse held still: shrink back
+        if self.shrinking is not None:
+            start, t0 = self.shrinking
+            d = self.cfg['shrink_time']
+            p = 1.0 if d <= 0 else min(1.0, (now - t0) / d)
+            self.scale = start + (1.0 - start) * p * p * (3 - 2 * p)
+            if p >= 1.0:
+                self.deactivate()
+                return
+        else:  # follow the target size smoothly
+            tau = max(0.01, self.cfg['grow_time'] / 3)
+            self.scale += (self.target - self.scale) * (1 - math.exp(-dt / tau))
         self.overlay.update(self.scale, px, py)
 
     # -- main loop ----------------------------------------------------------
@@ -572,12 +649,18 @@ class App:
         now = time.monotonic()
         _w, px, py, mask = self.root.get_device_position(self.pointer)
         if (px, py) != self.last_pos:
+            moved = math.hypot(px - self.last_pos[0], py - self.last_pos[1]) if self.last_pos else 0.0
             self.last_pos = (px, py)
             self.last_move = now
             if mask & BUTTONS:  # dragging, drawing, gaming: never enlarge
                 self.detector.reset()
             elif self.detector.update(px, py, now):
                 self.on_shake(now)
+            elif self.active:  # the more you move, the bigger it gets
+                self.grow(min(moved, 300.0) / 1000.0 * self.cfg['growth'], now)
+        if self.active and mask & BUTTONS:  # you clicked: found it, shrink back
+            self.clicked = True
+            self.shrink(now)
         if self.active:
             self.update_active(now, px, py)
         if self.active:
@@ -592,18 +675,18 @@ class App:
         return True
 
     def start_demo(self):
-        def grow(remaining):
+        def step():
             now = time.monotonic()
             self.demo_until = now + 1.5
-            self.on_shake(now)
-            if not self.active:  # cursor invisible right now
-                Gtk.main_quit()
-                return False
-            if remaining > 1:
-                GLib.timeout_add(200, grow, remaining - 1)
-            return False
-        steps = max(1, math.ceil((self.cfg['magnification'] - 1) / self.cfg['step']))
-        GLib.timeout_add(100, grow, steps)
+            if not self.active:
+                self.on_shake(now)
+                if not self.active:  # cursor invisible right now
+                    Gtk.main_quit()
+                    return False
+            else:
+                self.grow(1.0, now)
+            return self.target < self.cfg['magnification']
+        GLib.timeout_add(120, step)
 
 
 def single_instance_lock():
