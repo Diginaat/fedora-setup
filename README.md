@@ -23,13 +23,16 @@ with an **AMD Ryzen CPU** and an **NVIDIA GPU**. It works with any number of mon
 
 **Desktop**
 - Mint-Y-Dark-Orange theme, Mint-Y-Yaru icons, dark mode
-- [Bibata Modern Classic](https://github.com/ful1e5/Bibata_Cursor) cursor (downloaded from the
-  official v2.0.7 release, checksum-verified)
+- [Bibata Modern Classic](https://github.com/ful1e5/Bibata_Cursor) cursor **with a soft drop
+  shadow** (right and below). `files/make-bibata-cursors.py` builds this
+  `Bibata-Modern-Classic-Shadow` theme from Bibata's original vector drawings (v2.0.7 source,
+  checksum-verified), at all 14 sizes and with the animated cursors. Plain Bibata is installed
+  too, as a fallback. To change the shadow, edit `SHADOW_DX`/`SHADOW_DY`/`SHADOW_BLUR`/
+  `SHADOW_OPACITY` at the top of that file.
 - `cursor-shake`: shake the mouse and the pointer grows so you can find it, like KDE Plasma.
   The more you keep moving, the bigger it gets (up to 8×). It shrinks back when you hold the
-  mouse still or click. It stays sharp at any size: it draws from Bibata's original vector
-  images (downloaded from the v2.0.7 source, checksum-verified). Settings are in
-  `~/.config/cursor-shake.conf`.
+  mouse still or click. It stays sharp at any size (shadow included) because it draws from the
+  same vector drawings. Settings are in `~/.config/cursor-shake.conf`.
 - Num Lock on, event sounds off, power button shuts down
 - Fullscreen games bypass the compositor
 - **A taskbar on every monitor.** The main monitor gets the full taskbar and the others get

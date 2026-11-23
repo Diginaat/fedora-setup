@@ -10,7 +10,7 @@
 #             CachyOS kernel (the Fedora kernel stays in the boot menu as a fallback),
 #             kernel options, memory/disk/CPU/GPU tuning, "Performance" power profile,
 #             Steam, Lutris, Discord, Brave, GameMode, MangoHud, Claude Code
-#    desktop: Mint-Y-Dark-Orange theme, Mint-Y-Yaru icons, Bibata cursor, shake-to-grow
+#    desktop: Mint-Y-Dark-Orange theme, Mint-Y-Yaru icons, Bibata cursor with drop shadow, shake-to-grow
 #             cursor (grows up to 8x, sharp), Num Lock on, no event sounds, power button = shut down,
 #             a taskbar on EVERY monitor, each showing the apps from all monitors
 #
@@ -379,7 +379,8 @@ desktop_setup() {
   gset org.cinnamon.muffin unredirect-fullscreen-windows true
   ok "Mint-Y-Dark-Orange, Mint-Y-Yaru icons, dark apps, Num Lock on, no event sounds"
 
-  step "Mouse: Bibata cursor + shake to find the pointer"
+  step "Mouse: Bibata cursor with drop shadow + shake to find the pointer"
+  mkdir -p ~/.local/share/icons ~/.icons/default
   # Bibata cursor theme (GPL-3.0, github.com/ful1e5/Bibata_Cursor), official v2.0.7 release.
   # Uses files/Bibata-Modern-Classic.tar.xz if you put one there (offline install), else downloads it.
   local bibata=$FILES/Bibata-Modern-Classic.tar.xz tmpdir=""
@@ -393,41 +394,47 @@ desktop_setup() {
     warn "the Bibata cursor download has the wrong checksum: not installed"; rm -f "$bibata"
   fi
   if [[ -f $bibata ]]; then
-    mkdir -p ~/.local/share/icons ~/.icons/default
     tar -xJf "$bibata" -C ~/.local/share/icons
     [[ -e ~/.icons/Bibata-Modern-Classic ]] || ln -s ~/.local/share/icons/Bibata-Modern-Classic ~/.icons/Bibata-Modern-Classic
-    printf '[Icon Theme]\nInherits=Bibata-Modern-Classic\n' > ~/.icons/default/index.theme
-    gset org.cinnamon.desktop.interface cursor-theme 'Bibata-Modern-Classic'
-    gset org.cinnamon.desktop.interface cursor-size 24
-    gset org.gnome.desktop.interface cursor-theme 'Bibata-Modern-Classic'
-    gset org.gnome.desktop.interface cursor-size 24
-    ok "Bibata-Modern-Classic cursor, size 24"
+    ok "Bibata-Modern-Classic cursor theme"
   else
-    warn "could not get the Bibata cursor theme (internet?): cursor theme skipped"
+    warn "could not get the Bibata cursor theme (internet?)"
   fi
   [[ -n $tmpdir ]] && rm -rf "$tmpdir"
+
+  # The same cursors with a soft drop shadow (right and below), plus vector drawings so the
+  # shaken cursor stays sharp at 8x. Built from the official Bibata v2.0.7 source (GPL-3.0).
+  local cursor_theme=Bibata-Modern-Classic srcdir
+  local src_url=https://github.com/ful1e5/Bibata_Cursor/archive/refs/tags/v2.0.7.tar.gz
+  local src_sha=1f21e5cade53d668476f973bd8ec827882a0e32c38e0e766abf007f8b3b46313
+  local shadow=~/.local/share/icons/Bibata-Modern-Classic-Shadow
+  if [[ ! -f $shadow/index.theme || ! -f ~/.local/share/cursor-shake/Bibata-Modern-Classic-Shadow/hotspots.json ]]; then
+    srcdir=$(mktemp -d)
+    curl -fsSL -o "$srcdir/src.tar.gz" "$src_url" \
+      && echo "$src_sha  $srcdir/src.tar.gz" | sha256sum -c --quiet &>/dev/null \
+      && python3 -I "$FILES/make-bibata-cursors.py" "$srcdir/src.tar.gz" ~/.local/share/icons ~/.local/share/cursor-shake >/dev/null
+    rm -rf "$srcdir"
+  fi
+  if [[ -f $shadow/index.theme ]]; then
+    cursor_theme=Bibata-Modern-Classic-Shadow
+    [[ -e ~/.icons/$cursor_theme ]] || ln -s "$shadow" ~/.icons/$cursor_theme
+    ok "drop shadow (right and below) and sharp big-cursor drawings"
+  else
+    warn "could not build the drop-shadow cursors: using plain Bibata"
+  fi
+  if [[ -d ~/.local/share/icons/$cursor_theme ]]; then
+    printf '[Icon Theme]\nInherits=%s\n' "$cursor_theme" > ~/.icons/default/index.theme
+    gset org.cinnamon.desktop.interface cursor-theme "$cursor_theme"
+    gset org.cinnamon.desktop.interface cursor-size 24
+    gset org.gnome.desktop.interface cursor-theme "$cursor_theme"
+    gset org.gnome.desktop.interface cursor-size 24
+    ok "cursor: $cursor_theme, size 24"
+  fi
+
   if [[ -f $FILES/cursor-shake ]]; then
     mkdir -p ~/.local/bin ~/.config/autostart
     install -m 755 "$FILES/cursor-shake" ~/.local/bin/cursor-shake
     [[ -f ~/.config/cursor-shake.conf ]] || cp "$FILES/cursor-shake.conf" ~/.config/cursor-shake.conf
-    # Vector drawings of the Bibata cursors, so the shaken cursor stays crisp even at 8x.
-    # Made from the official Bibata v2.0.7 source (GPL-3.0); only the SVGs and hotspots are kept.
-    local src_url=https://github.com/ful1e5/Bibata_Cursor/archive/refs/tags/v2.0.7.tar.gz
-    local src_sha=1f21e5cade53d668476f973bd8ec827882a0e32c38e0e766abf007f8b3b46313
-    local svgdir=~/.local/share/cursor-shake/Bibata-Modern-Classic srcdir
-    if [[ -f $svgdir/hotspots.json ]]; then
-      ok "sharp big-cursor drawings already installed"
-    else
-      srcdir=$(mktemp -d)
-      if curl -fsSL -o "$srcdir/src.tar.gz" "$src_url" \
-         && echo "$src_sha  $srcdir/src.tar.gz" | sha256sum -c --quiet &>/dev/null \
-         && python3 -I "$FILES/prepare-bibata-svgs.py" "$srcdir/src.tar.gz" "$svgdir" >/dev/null; then
-        ok "sharp big-cursor drawings"
-      else
-        warn "could not get the Bibata source drawings: the big cursor uses the 96 px images (a bit softer)"
-      fi
-      rm -rf "$srcdir"
-    fi
     cat > ~/.config/autostart/cursor-shake.desktop <<EOF
 [Desktop Entry]
 Type=Application

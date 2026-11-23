@@ -303,8 +303,9 @@ _svg_hotspots = {}
 
 
 def load_svg_cursor(theme, name, size):
-    """Draw ~/.local/share/cursor-shake/<theme>/<name>.svg at size x size pixels.
-    Returns (surface, xhot, yhot) or None if there is no vector image."""
+    """Draw ~/.local/share/cursor-shake/<theme>/<name>.svg for a cursor of `size` pixels
+    (plus room for a shadow, if the drawing has one).
+    Returns (surface, image size, xhot, yhot) or None if there is no vector image."""
     folder = os.path.join(SVG_DIR, theme)
     path = os.path.join(folder, name + '.svg')
     if Rsvg is None or not os.path.isfile(path):
@@ -317,21 +318,25 @@ def load_svg_cursor(theme, name, size):
             _svg_hotspots[folder] = {}
     info = _svg_hotspots[folder]
     hot = info.get('hotspots', {}).get(name)
-    canvas = float(info.get('canvas', 256))
+    canvas = float(info.get('canvas', 256))  # drawing units that make up the cursor itself
+    pad = float(info.get('pad', 0))          # extra units around it (room for a shadow)
     if hot is None:
         return None
+    k = size / canvas
+    pad_px = math.ceil(pad * k)
+    n = size + 2 * pad_px
     try:
         handle = Rsvg.Handle.new_from_file(path)
-        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, n, n)
         viewport = Rsvg.Rectangle()
-        viewport.x, viewport.y, viewport.width, viewport.height = 0, 0, size, size
+        viewport.x = viewport.y = pad_px - pad * k
+        viewport.width = viewport.height = (canvas + 2 * pad) * k
         handle.render_document(cairo.Context(surface), viewport)
     except GLib.Error as e:
         log(f'cannot draw {path}: {e.message}')
         return None
     surface.flush()
-    f = size / canvas
-    return surface, min(size - 1, round(hot[0] * f)), min(size - 1, round(hot[1] * f))
+    return surface, n, min(n - 1, pad_px + int(hot[0] * k)), min(n - 1, pad_px + int(hot[1] * k))
 
 
 def theme_cursor_dirs(theme, seen=None):
@@ -549,8 +554,8 @@ class App:
             for svg_name in dict.fromkeys([name] + ([os.path.basename(os.path.realpath(path))] if path else [])):
                 drawn = load_svg_cursor(theme, svg_name, want)
                 if drawn:
-                    surface, xhot, yhot = drawn
-                    image = CursorImage(None, want, want, xhot, yhot, unit=shown / want, surface=surface)
+                    surface, n, xhot, yhot = drawn
+                    image = CursorImage(None, n, n, xhot, yhot, unit=shown / want, surface=surface)
                     break
             if image is None and path:
                 loaded = load_xcursor(path, want)
