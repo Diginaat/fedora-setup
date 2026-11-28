@@ -48,6 +48,11 @@ const MATCH_LIMIT = 6;        // average colour difference (0-255) still counted
 const BUTTONS = Clutter.ModifierType.BUTTON1_MASK | Clutter.ModifierType.BUTTON2_MASK |
                 Clutter.ModifierType.BUTTON3_MASK;
 const XCURSOR_MAGIC = 0x72756358;   // "Xcur"
+// When several theme cursors look alike to the extension (same size and hotspot), the one
+// that apps use most is shown until a comparison says otherwise.
+const COMMON = ['left_ptr', 'default', 'xterm', 'text', 'hand2', 'pointer', 'top_side', 'bottom_side',
+                'left_side', 'right_side', 'top_left_corner', 'top_right_corner', 'bottom_left_corner',
+                'bottom_right_corner', 'sb_h_double_arrow', 'sb_v_double_arrow', 'fleur', 'watch'];
 const XCURSOR_IMAGE = 0xfffd0002;
 
 var app = null;  // the running instance (var: reachable from Looking Glass for debugging)
@@ -424,10 +429,15 @@ class ShakeCursor {
         this.cfg = loadConfig();
         this.detector = new ShakeDetector(this.cfg);
         this.tracker = Meta.CursorTracker.get_for_display(global.display);
+        this.seat = Clutter.get_default_backend().get_default_seat();
         this.settings = new Gio.Settings({schema_id: 'org.cinnamon.desktop.interface'});
         this.index = null;
         this.images = new Map();      // cached big images: "theme/name/size"
-        this.known = null;            // [sprite, image] of the last cursor recognised
+        this.known = null;            // [sprite, image] of the last cursor looked up
+        this.lastSeen = new Map();    // "w,h,xhot,yhot" -> theme cursor it last turned out to be
+        this.comparing = 0;           // comparisons running (they need the real cursor shown)
+        this.painted = false;         // our cursor has been drawn since it appeared
+        this.destroyed = false;
         this.image = null;
         this.active = false;
         this.hidden = false;          // we hid the real cursor
@@ -460,6 +470,7 @@ class ShakeCursor {
             this.cfg = loadConfig();
             this.detector = new ShakeDetector(this.cfg);
             this.images.clear();
+            this.lastSeen.clear();
             this.known = null;
         });
         // GameMode (gamemoderun) says how many games are running; its count is kept up to
@@ -479,6 +490,7 @@ class ShakeCursor {
     }
 
     destroy() {
+        this.destroyed = true;
         this.deactivate();
         this.gameModeCancel.cancel();
         for (const [object, id] of this.signals)
@@ -496,6 +508,7 @@ class ShakeCursor {
             this.index.destroy();
         this.index = new ThemeIndex(this.settings.get_string('cursor-theme'));
         this.images.clear();
+        this.lastSeen.clear();
         this.known = null;
     }
 
@@ -523,9 +536,10 @@ class ShakeCursor {
     }
 
     // The best image for the cursor on screen now. Calls `done(image)` at once when that is
-    // clear, else first with the plain sprite and again once the theme image is recognised.
-    // Null means there is no cursor (an app hid it).
-    findImage(done) {
+    // clear. Otherwise, with `interim`, first with the best guess (or the plain sprite); the
+    // theme image is put on screen once it is recognised. Null means there is no cursor
+    // (an app hid it).
+    findImage(done, interim = true) {
         const sprite = this.tracker.get_sprite();
         if (!sprite)
             return done(null);
@@ -545,17 +559,36 @@ class ShakeCursor {
             return done(found(null));
         if (names.length === 1)
             return done(found(this.bigImage(candidates[0].theme, names[0], candidates[0].nominal)));
-        // Several theme cursors share this size and hotspot (the arrow and "copy", the text
-        // beam and "wait", ...): compare the screen with and without the cursor drawn.
-        done(plain);
+        // Several theme cursors share this size and hotspot (the arrow and "copy", the window's
+        // top-edge resize arrow and "top_tee", ...): compare the screen with and without the
+        // cursor drawn. Apps send a new image every time the shape changes, several times a
+        // second when you shake across a title bar, so a guess is shown at once: what this
+        // shape turned out to be last time, else the most common cursor of the ones that fit.
+        const key = `${w},${h},${xhot},${yhot}`;
+        const rank = c => (i => i < 0 ? COMMON.length : i)(COMMON.indexOf(c.name));
+        const pick = this.lastSeen.get(key) || candidates.reduce((a, b) => rank(b) < rank(a) ? b : a);
+        const guess = this.bigImage(pick.theme, pick.name, pick.nominal) || plain;
+        // While ours is big the real cursor is hidden, and a comparison needs it on screen:
+        // keep the guess (the next shake checks it, while the real cursor is still visible).
+        if (this.hidden)
+            return done(guess);
+        if (interim)
+            done(guess);
         this.compare(sprite, w, h, xhot, yhot, best => {
-            const image = found(best && this.bigImage(best.theme, best.name, best.nominal));
-            if (this.active && this.tracker.get_sprite() === sprite)
+            if (best)
+                this.lastSeen.set(key, best);
+            // no match (at a screen edge the screenshots come out too small): keep the guess
+            const image = found((best && this.bigImage(best.theme, best.name, best.nominal)) || guess);
+            if (this.active && this.tracker.get_sprite() === sprite && image !== this.image)
                 this.setImage(image);
         }, candidates);
     }
 
     compare(sprite, w, h, xhot, yhot, done, candidates) {
+        // The screenshot "with cursor" is empty while the real cursor is hidden: keep it shown
+        // until both screenshots are taken (ours appears in the same frame a shake starts).
+        this.comparing++;
+        this.syncPointer();
         const [px, py] = global.get_pointer();
         const base = GLib.build_filenamev([GLib.get_user_runtime_dir(), `cursor-shake-${this.serial++}`]);
         const paths = [`${base}-with.png`, `${base}-without.png`];
@@ -585,6 +618,10 @@ class ShakeCursor {
             }
             for (const p of paths)
                 GLib.unlink(p);
+            this.comparing--;
+            if (this.destroyed)
+                return;
+            this.syncPointer();
             done(best);
         };
         // Both from the same frame; at a screen edge they come out smaller and are not used
@@ -672,12 +709,11 @@ class ShakeCursor {
         global.stage.set_child_above_sibling(this.actor, null);
         this.actor.show();
         // hide the real cursor once ours is on screen
+        this.painted = false;
         const id = global.stage.connect('after-paint', () => {
             global.stage.disconnect(id);
-            if (this.active && !this.hidden) {
-                this.tracker.set_pointer_visible(false);
-                this.hidden = true;
-            }
+            this.painted = true;
+            this.syncPointer();
         });
         this.frameSource = GLib.timeout_add(GLib.PRIORITY_HIGH, FRAME_MS, () => this.frame());
     }
@@ -687,14 +723,31 @@ class ShakeCursor {
             GLib.source_remove(this.frameSource);
         this.frameSource = 0;
         this.actor.hide();
-        if (this.hidden)
-            this.tracker.set_pointer_visible(true);
-        this.hidden = false;
         this.active = false;
+        this.painted = false;
+        this.syncPointer();
         this.scale = this.target = 1.0;
         this.shrinking = null;
         this.clicked = false;
         this.detector.reset();
+    }
+
+    // The real cursor is hidden while ours is on screen, except while a comparison needs it.
+    syncPointer() {
+        const hide = this.active && this.painted && this.comparing === 0;
+        if (hide === this.hidden)
+            return;
+        if (hide) {
+            // Muffin takes the pointer away from the app under it while the cursor is
+            // hidden, so scrolling and clicks would get lost. Keep it there (as Cinnamon's
+            // own magnifier does).
+            this.seat.inhibit_unfocus();
+            this.tracker.set_pointer_visible(false);
+        } else {
+            this.tracker.set_pointer_visible(true);
+            this.seat.uninhibit_unfocus();
+        }
+        this.hidden = hide;
     }
 
     frame() {
@@ -764,7 +817,7 @@ class ShakeCursor {
                         this.deactivate();  // the app hid the cursor (game, video)
                     else if (image !== this.image)
                         this.setImage(image);
-                });
+                }, false);
             }
             return GLib.SOURCE_REMOVE;
         });
