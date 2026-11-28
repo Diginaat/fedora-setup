@@ -24,7 +24,8 @@ with an **AMD Ryzen CPU** and an **NVIDIA GPU**. It works with any number of mon
   and PowerMizer "Prefer Maximum Performance"
 - "Performance" power profile (tuned `throughput-performance`)
 - Turns off services a gaming desktop doesn't use
-- Apps: Steam, Lutris, Discord, Brave, GameMode, MangoHud, Claude Code
+- Apps: Steam, Lutris, Discord, Brave, GameMode, MangoHud, Claude Code, and Blender (the newest
+  LTS release from blender.org, in `/opt/blender`; running the script again updates it)
 
 **Desktop**
 - Mint-Y-Dark-Orange theme, Mint-Y-Yaru icons, dark mode

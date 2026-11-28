@@ -10,7 +10,8 @@
 #             NVIDIA's CUDA toolkit (nvcc ...; the driver stays RPM Fusion's),
 #             CachyOS kernel (the Fedora kernel stays in the boot menu as a fallback),
 #             kernel options, memory/disk/CPU/GPU tuning, "Performance" power profile,
-#             Steam, Lutris, Discord, Brave, GameMode, MangoHud, Claude Code
+#             Steam, Lutris, Discord, Brave, GameMode, MangoHud, Claude Code,
+#             Blender (newest LTS from blender.org; running again updates it)
 #    desktop: Mint-Y-Dark-Orange theme, Mint-Y-Yaru icons, Bibata cursor with drop shadow, shake-to-grow
 #             cursor (grows up to 8x, sharp), Num Lock on, no event sounds, power button = shut down,
 #             a taskbar on EVERY monitor, each showing the apps from all monitors,
@@ -53,7 +54,7 @@ step() { STEP=$((STEP + 1)); echo; echo "== $STEP. $* =="; }
 if [[ $EUID -eq 0 ]]; then
   echo "Run this as your normal user, not with sudo (it asks for your password itself)."; exit 1
 fi
-usage() { sed -n '2,34p' "${BASH_SOURCE[0]}"; exit 1; }
+usage() { sed -n '2,35p' "${BASH_SOURCE[0]}"; exit 1; }
 case $MODE in all|system|desktop|taskbar|session) ;; *) usage ;; esac
 case $SESSION in ''|x11|wayland) ;; *) usage ;; esac
 . /etc/os-release
@@ -141,6 +142,57 @@ EOF
   fi
 }
 
+# Blender, the newest LTS (long-term support) release, from blender.org into /opt/blender.
+# Fedora's own package follows the newest release instead, and that is not always an LTS.
+# Which versions are LTS: Blender's release notes. Running again updates to the newest
+# bug-fix release of the newest LTS.
+BLENDER_DL=https://download.blender.org/release
+BLENDER_NOTES=https://developer.blender.org/docs/release_notes/
+blender_setup() {
+  local lts file ver have sum tmp
+  lts=$(curl -fsSL --max-time 30 "$BLENDER_NOTES" 2>/dev/null | grep -oE '\b[0-9]+\.[0-9]+ LTS' | sort -uV | tail -1)
+  lts=${lts% LTS}
+  if [[ -z $lts ]]; then warn "could not find out the newest Blender LTS (no internet?): Blender skipped"; return; fi
+  file=$(curl -fsSL --max-time 30 "$BLENDER_DL/Blender$lts/" 2>/dev/null \
+         | grep -oE "blender-${lts//./\\.}\.[0-9]+-linux-x64\.tar\.xz" | sort -uV | tail -1)
+  if [[ -z $file ]]; then warn "no Linux download found for Blender $lts LTS: Blender skipped"; return; fi
+  ver=${file#blender-}; ver=${ver%-linux-x64.tar.xz}
+  have=$(timeout 60 /opt/blender/blender --version 2>/dev/null | sed -n 's/^Blender \([0-9.]*\).*/\1/p' | head -1)
+  if [[ $have == "$ver" ]]; then
+    ok "Blender $ver LTS (already the newest)"
+  else
+    echo "  ...   downloading Blender $ver LTS (about 400 MB)"
+    tmp=$(mktemp -d)
+    if ! curl -fL --retry 3 --progress-bar -o "$tmp/$file" "$BLENDER_DL/Blender$lts/$file"; then
+      rm -rf "$tmp"; warn "the Blender download failed: Blender skipped"; return
+    fi
+    sum=$(curl -fsSL --max-time 30 "$BLENDER_DL/Blender$lts/blender-$ver.sha256" 2>/dev/null | awk -v f="$file" '$2 == f {print $1}')
+    if [[ -z $sum ]] || ! echo "$sum  $tmp/$file" | sha256sum -c --status; then
+      rm -rf "$tmp"; warn "the Blender download did not match its checksum: Blender skipped"; return
+    fi
+    # Unpack next to the old version, then swap, so a failure never leaves Blender half-installed
+    sudo rm -rf /opt/blender.new /opt/blender.old
+    sudo mkdir -p /opt/blender.new
+    if ! sudo tar -xJf "$tmp/$file" -C /opt/blender.new --strip-components=1 --no-same-owner; then
+      sudo rm -rf /opt/blender.new "$tmp"; warn "could not unpack Blender: Blender skipped"; return
+    fi
+    rm -rf "$tmp"
+    [[ -d /opt/blender ]] && sudo mv /opt/blender /opt/blender.old
+    sudo mv /opt/blender.new /opt/blender && sudo rm -rf /opt/blender.old
+    ok "Blender $ver LTS in /opt/blender$([[ -n $have ]] && echo " (was $have)")"
+  fi
+  sudo ln -sfn /opt/blender/blender-launcher /usr/local/bin/blender
+  sudo install -Dm644 /opt/blender/blender.svg /usr/share/icons/hicolor/scalable/apps/blender.svg
+  sudo install -Dm644 /opt/blender/blender-symbolic.svg /usr/share/icons/hicolor/symbolic/apps/blender-symbolic.svg
+  # On Wayland, Blender draws no title bar or minimize/maximize/close buttons under Cinnamon.
+  # Started through XWayland, Cinnamon draws them as for any other window (no change on X11).
+  sed 's|^Exec=blender |Exec=env WAYLAND_DISPLAY= blender |' /opt/blender/blender.desktop \
+    | sudo tee /usr/share/applications/blender.desktop >/dev/null
+  sudo gtk-update-icon-cache -qtf /usr/share/icons/hicolor &>/dev/null
+  sudo update-desktop-database -q /usr/share/applications &>/dev/null
+  ok "Blender is in the menu, and 'blender' works in a terminal"
+}
+
 # ==========================================================================================
 system_setup() {
   need_sudo
@@ -212,6 +264,9 @@ system_setup() {
   else
     warn "Claude Code failed to install"
   fi
+
+  step "Blender (newest LTS, from blender.org)"
+  blender_setup
 
   if $HAVE_NVIDIA; then
     step "NVIDIA driver (RPM Fusion)"
