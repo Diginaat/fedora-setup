@@ -11,7 +11,8 @@
 #             CachyOS kernel (the Fedora kernel stays in the boot menu as a fallback),
 #             kernel options, memory/disk/CPU/GPU tuning, "Performance" power profile
 #    apps   : you pick them from a list: Steam, Lutris, Discord, Brave, VLC, Spotify, Blender,
-#             ArtCraft Launcher, VS Code, Git + GitHub sign-in, Go, .NET, Claude Code ...
+#             ArtCraft Launcher, Krita, Tahoma2D, VS Code, Git + GitHub sign-in, Go, .NET, Docker,
+#             Claude Code, Codex, OpenCode, Timeshift ... (picked by category)
 #             The list is in apps.sh; adding an app there is one line.
 #    desktop: Mint-Y-Dark-Orange theme, Mint-Y-Yaru icons, Bibata cursor with drop shadow, shake-to-grow
 #             cursor (grows up to 8x, sharp), Num Lock on, no event sounds, power button = shut down,
@@ -37,7 +38,8 @@
 #         bash setup.sh session    only choose what starts at login: X11 or Wayland
 #                                  (or straight away: bash setup.sh session x11 / wayland)
 #         Add --text (bash setup.sh --text ...) to answer in the terminal instead of in windows;
-#         without a terminal question it then installs the apps ticked by default in apps.sh.
+#         without a terminal question it then installs the apps ticked by default in apps.sh
+#         that are not installed yet.
 #  Safe to run again: nothing gets added twice.
 # ==========================================================================================
 set -uo pipefail
@@ -892,21 +894,58 @@ choose_apps() {
     done
     CHOSEN_APPS=("${APPS_GIVEN[@]}"); return
   fi
-  if ! $GUI; then
-    for id in "${APP_IDS[@]}"; do [[ ${APP_DEFAULT[$id]} == on ]] && CHOSEN_APPS+=("$id"); done
-    return
-  fi
-  local rows=() tick out
+  # Ticked to start with: the apps that are "on" in apps.sh and not installed yet
+  declare -gA TICK=() INSTALLED=()
+  local groups=() g
   for id in "${APP_IDS[@]}"; do
-    tick=FALSE; [[ ${APP_DEFAULT[$id]} == on ]] && tick=TRUE
-    rows+=("$tick" "$id" "${APP_GROUP[$id]}" "${APP_NAME[$id]}" "${APP_DESC[$id]}"
-           "$(app_installed "$id" && echo installed)")
+    INSTALLED[$id]=""; app_installed "$id" && INSTALLED[$id]=installed
+    TICK[$id]=FALSE; [[ ${APP_DEFAULT[$id]} == on && -z ${INSTALLED[$id]} ]] && TICK[$id]=TRUE
+    [[ " ${groups[*]} " == *" ${APP_GROUP[$id]} "* ]] || groups+=("${APP_GROUP[$id]}")
   done
-  out=$(zenity --list --checklist --title="PC setup: apps" --width=980 --height=640 --ok-label="Next" \
-        --text="<b>Tick the apps to install.</b>\nTicked apps that are installed already get updated where possible. Unticking never removes anything." \
-        --column="" --column=id --column="Group" --column="App" --column="What it is" --column="" \
-        --hide-column=2 --print-column=2 --separator=" " "${rows[@]}" 2>/dev/null) || cancelled
-  read -ra CHOSEN_APPS <<<"$out"
+  if $GUI; then
+    # The categories first; open one to tick its apps; Continue when done
+    local rows names n t out rc
+    while :; do
+      rows=()
+      for g in "${groups[@]}"; do
+        names=""; n=0; t=0
+        for id in "${APP_IDS[@]}"; do
+          [[ ${APP_GROUP[$id]} == "$g" ]] || continue
+          n=$((n + 1))
+          [[ ${TICK[$id]} == TRUE ]] && { t=$((t + 1)); names+="${names:+, }${APP_NAME[$id]}"; }
+        done
+        rows+=("$g" "$t of $n" "${names:-—}")
+      done
+      out=$(zenity --list --title="PC setup: apps" --width=900 --height=460 \
+            --text="<b>Which apps should be installed?</b>\nOpen a category to tick its apps, then press Continue.\nInstalled apps start unticked: tick one to update it. Unticking never removes anything." \
+            --column="Category" --column="Ticked" --column="Will be installed" \
+            --ok-label="Open category" --extra-button="Continue" --cancel-label="Cancel" \
+            "${rows[@]}" 2>/dev/null)
+      rc=$?
+      [[ $out == Continue ]] && break
+      (( rc == 0 )) || cancelled
+      [[ -n $out ]] && choose_in_group "${out%%|*}"
+    done
+  fi
+  for id in "${APP_IDS[@]}"; do [[ ${TICK[$id]} == TRUE ]] && CHOSEN_APPS+=("$id"); done
+  return 0
+}
+
+choose_in_group() {  # GROUP: tick its apps (Back keeps the ticks as they were)
+  local g=$1 id rows=() out picked
+  for id in "${APP_IDS[@]}"; do
+    [[ ${APP_GROUP[$id]} == "$g" ]] || continue
+    rows+=("${TICK[$id]}" "$id" "${APP_NAME[$id]}" "${APP_DESC[$id]}" "${INSTALLED[$id]}")
+  done
+  out=$(zenity --list --checklist --title="PC setup: $g" --width=900 --height=460 \
+        --text="<b>$g</b>: tick the apps to install." --ok-label="Done" --cancel-label="Back" \
+        --column="" --column=id --column="App" --column="What it is" --column="" \
+        --hide-column=2 --print-column=2 --separator=" " "${rows[@]}" 2>/dev/null) || return 0
+  picked=" $out "
+  for id in "${APP_IDS[@]}"; do
+    [[ ${APP_GROUP[$id]} == "$g" ]] || continue
+    if [[ $picked == *" $id "* ]]; then TICK[$id]=TRUE; else TICK[$id]=FALSE; fi
+  done
 }
 
 # Name and email for git commits, when Git is chosen and git does not know them yet

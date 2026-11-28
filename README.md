@@ -25,7 +25,7 @@ with an **AMD Ryzen CPU** and an **NVIDIA GPU**. It works with any number of mon
 - "Performance" power profile (tuned `throughput-performance`)
 - Turns off services a gaming desktop doesn't use
 
-**Apps** (you tick the ones you want in a list; see [Adding an app](#adding-an-app))
+**Apps** (you pick them by category; see [Adding an app](#adding-an-app))
 
 | Group | App | From |
 |---|---|---|
@@ -43,12 +43,16 @@ with an **AMD Ryzen CPU** and an **NVIDIA GPU**. It works with any number of mon
 | Development | Git + GitHub CLI, then sign in to GitHub in the browser; git uses that sign-in | Fedora |
 | Development | Go, newest | go.dev, in `/usr/local/go` (checksum-verified) |
 | Development | .NET SDKs: the newest LTS and the two versions before it (now 10, 9 and 8) | Microsoft, side by side in `/opt/dotnet` |
-| Development | Claude Code | Anthropic's installer |
+| Development | Docker Engine + Compose (`docker` works without sudo after the next login) | Docker's repository |
+| AI | Claude Code | Anthropic's installer |
+| AI | Codex | OpenAI's installer (checks every download's SHA-256) |
+| AI | OpenCode, newest | [anomalyco/opencode](https://github.com/anomalyco/opencode) releases (checksum-verified), in `~/.opencode/bin` so `opencode upgrade` works |
+| System | Timeshift (system snapshots, to undo a bad update) | Fedora |
 
 The .NET versions come from Microsoft's own list, so they move along by themselves. Versions
 Microsoft no longer supports (.NET 9 and 8 since 10 November 2026) are listed but not ticked.
-Ticking an app that is installed already updates it where that makes sense (Blender, Go, .NET,
-Tahoma2D, the GitHub apps); unticking an app never removes it.
+Apps that are installed already start unticked. Ticking one updates it where that makes sense
+(Blender, Go, .NET, Tahoma2D, the GitHub apps); unticking an app never removes it.
 
 Every app goes in the start-menu section of its group, and only there: Creative → Graphics,
 Media → Multimedia (Sound & Video), Development → Programming, Games → Games, Internet →
@@ -107,7 +111,8 @@ Accessories, Steam in both Games and Internet). The fix is a small file per app 
    bash setup.sh
    ```
 
-   Windows open to choose what to set up, which apps to install, and X11 or Wayland. Then it
+   Windows open to choose what to set up, which apps to install (by category: open one, tick
+   its apps, then Continue), and X11 or Wayland. Then it
    runs, with a small window showing the current step (the terminal shows the details), and at
    the end it shows a summary and offers to reboot. Everything is asked at the start, so you
    can walk away while it works. Everything takes about 15-30 minutes.
@@ -124,7 +129,8 @@ You can also run one part at a time:
 | `bash setup.sh session` | only choose what starts at login: X11 or Wayland (`session x11` / `session wayland` skips the question) |
 
 Add `--text` (for example `bash setup.sh --text`) to answer in the terminal instead of in
-windows. In that mode it installs the apps that are ticked by default in `apps.sh`.
+windows. In that mode it installs the apps that are ticked by default in `apps.sh` and not
+installed yet.
 
 It is safe to run again: nothing gets added twice.
 
@@ -147,8 +153,10 @@ app myapp      Creative     on   "My App"              "Something from GitHub"  
 | `github` | `owner/repo` and the package name inside the `.rpm` | the newest x86_64 `.rpm` of that project's GitHub releases, checked against the SHA-256 GitHub keeps for it |
 | `run` | a function name (and arguments) | your own install function in `apps.sh`; the Blender, Go, .NET and VS Code ones are examples |
 
-`GROUP` also decides the start-menu section (Games, Internet, Media, Creative, Development,
-Office, Tools or System; other names leave the app where it puts itself). `DEFAULT` is `on`
+`GROUP` is the category the app is listed under (categories appear in the order they first
+appear in `apps.sh`, so a new name makes a new category). It also decides the start-menu section
+(Games, Internet, Media, Creative, Development, Office, Tools or System; other names, like AI,
+leave the app where it puts itself). `DEFAULT` is `on`
 (ticked when the list opens) or `off`. The new app appears in the list the next
 time you run `bash setup.sh` or `bash setup.sh apps`.
 

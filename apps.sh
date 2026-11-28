@@ -10,7 +10,8 @@
 #    GROUP    the group it is listed under; it also puts the app in that part of the start menu:
 #               Games -> Games          Internet -> Internet        Media -> Multimedia
 #               Creative -> Graphics    Development -> Development  Office -> Office
-#               Tools -> Accessories    System -> Administration    (other groups: left as the app says)
+#               Tools -> Accessories    System -> Administration    (other groups, like AI: left as the app says)
+#             In the app list, the groups are the categories you open, in the order they first appear here.
 #    DEFAULT  on = ticked when the list opens, off = not ticked
 #    HOW and WHAT:
 #      dnf      PACKAGE...              packages from Fedora or RPM Fusion
@@ -46,7 +47,11 @@ catalog() {
   app git        Development  on   "Git + GitHub sign-in"      "Git, the GitHub CLI, and signing in to GitHub" run     install_git
   app go         Development  on   "Go"                        "The Go programming language (newest)"         run      install_go
   dotnet_apps    # .NET: the newest LTS and the two versions before it, read from Microsoft's list
-  app claude     Development  on   "Claude Code"               "AI coding assistant in the terminal"          run      install_claude
+  app docker     Development  on   "Docker"                    "Runs apps in containers (Docker Engine + Compose)" run  install_docker
+  app claude     AI           on   "Claude Code"               "Anthropic's AI coding assistant in the terminal" run    install_claude
+  app codex      AI           on   "Codex"                     "OpenAI's AI coding assistant in the terminal" run      install_codex
+  app opencode   AI           on   "OpenCode"                  "Open-source AI coding assistant in the terminal" run   install_opencode
+  app timeshift  System       on   "Timeshift"                 "System snapshots: undo a bad update"          dnf      timeshift
 }
 
 # ==========================================================================================
@@ -204,10 +209,27 @@ ensure_flathub() {
   flatpak remotes --system 2>/dev/null | grep -q '^flathub' || { warn "could not add Flathub"; return 1; }
 }
 
+# GitHub's API allows 60 calls an hour without signing in; with your GitHub sign-in (gh) 5000
+github_api() {  # PATH like repos/OWNER/REPO/releases/latest
+  local token auth=(); token=$(gh auth token 2>/dev/null)
+  [[ -n $token ]] && auth=(-H "Authorization: Bearer $token")
+  curl -fsSL --max-time 30 "${auth[@]}" "https://api.github.com/$1"
+}
+
+# The newest release's file NAME of a GitHub project: prints "tag url sha256" (sha256 "-" if none)
+github_asset() {  # OWNER/REPO NAME
+  github_api "repos/$1/releases/latest" 2>/dev/null | python3 -c '
+import json, sys
+r = json.load(sys.stdin)
+a = next(a for a in r["assets"] if a["name"] == sys.argv[1])
+print(r["tag_name"], a["browser_download_url"], (a.get("digest") or "-").removeprefix("sha256:"))
+' "$2" 2>/dev/null
+}
+
 # The newest x86_64 .rpm of a GitHub project, checked against the SHA-256 GitHub keeps for it
 install_github_rpm() {  # OWNER/REPO PACKAGE
   local repo=$1 pkg=$2 info tag file url sum ver have tmp
-  info=$(curl -fsSL --max-time 30 "https://api.github.com/repos/$repo/releases/latest" 2>/dev/null | python3 -c '
+  info=$(github_api "repos/$repo/releases/latest" 2>/dev/null | python3 -c '
 import json, re, sys
 r = json.load(sys.stdin)
 for a in r.get("assets", []):
@@ -300,13 +322,7 @@ install_tahoma2d_installed() { [[ -x $T2D_DIR/Tahoma2D.AppImage ]]; }
 install_tahoma2d_desktop() { echo "$T2D_DESKTOP"; }
 install_tahoma2d() {
   local tag url sum have tmp item size
-  read -r tag url sum < <(curl -fsSL --max-time 30 "https://api.github.com/repos/$T2D_REPO/releases/latest" 2>/dev/null \
-    | python3 -c '
-import json, sys
-r = json.load(sys.stdin)
-a = next(a for a in r["assets"] if a["name"] == sys.argv[1])
-print(r["tag_name"], a["browser_download_url"], (a.get("digest") or "-").removeprefix("sha256:"))
-' "$T2D_ASSET" 2>/dev/null)
+  read -r tag url sum < <(github_asset "$T2D_REPO" "$T2D_ASSET")
   if [[ -z $url ]]; then warn "could not find the newest Tahoma2D (no internet?): Tahoma2D skipped"; return 1; fi
   if [[ $sum == - ]]; then warn "GitHub has no checksum for $T2D_ASSET: Tahoma2D skipped"; return 1; fi
   sudo dnf -y install fuse-libs &>/dev/null     # AppImages need FUSE 2
@@ -507,6 +523,70 @@ done
 EOF
   sudo ln -sfn /opt/dotnet/dotnet /usr/local/bin/dotnet
   ok ".NET SDK $(/opt/dotnet/dotnet --list-sdks | awk -v c="$ch." 'index($1, c) == 1 {v = $1} END {print v}') in /opt/dotnet"
+}
+
+# --- Docker: Docker Engine from Docker's own repository (Docker's install guide for Fedora) --
+# You can use docker without sudo after the next login. Note that the docker group can do
+# anything as root, so only your own account is added.
+install_docker_installed() { rpm -q docker-ce &>/dev/null; }
+install_docker() {
+  local p old=()
+  # Older Docker packages and Fedora's own (moby-engine, podman-docker) clash with Docker CE
+  for p in docker docker-client docker-client-latest docker-common docker-latest docker-latest-logrotate \
+           docker-logrotate docker-selinux docker-engine-selinux docker-engine moby-engine podman-docker; do
+    rpm -q "$p" &>/dev/null && old+=("$p")
+  done
+  if (( ${#old[@]} )); then
+    sudo dnf -y remove "${old[@]}" &>/dev/null && ok "removed ${old[*]} (they clash with Docker)"
+  fi
+  if [[ ! -f /etc/yum.repos.d/docker-ce.repo ]] && ! sudo dnf config-manager addrepo \
+       --from-repofile=https://download.docker.com/linux/fedora/docker-ce.repo &>/dev/null; then
+    warn "could not add Docker's repository: Docker skipped"; return 1
+  fi
+  if ! sudo dnf -y install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin; then
+    warn "Docker did not install"; return 1
+  fi
+  sudo systemctl enable --now docker &>/dev/null || warn "Docker is installed but did not start"
+  sudo usermod -aG docker "$USER"
+  ok "Docker $(rpm -q --qf '%{VERSION}' docker-ce) with Compose; 'docker' without sudo after the next login"
+}
+
+# --- Codex: OpenAI's own installer (into ~/.local/bin; it checks every download's SHA-256) ---
+install_codex_installed() { [[ -x ~/.local/bin/codex ]] || command -v codex &>/dev/null; }
+install_codex() {
+  local tmp; tmp=$(mktemp -d)
+  if curl -fsSL --retry 3 -o "$tmp/install.sh" https://chatgpt.com/codex/install.sh \
+     && CODEX_NON_INTERACTIVE=1 sh "$tmp/install.sh" &>/dev/null && install_codex_installed; then
+    ok "Codex $(~/.local/bin/codex --version 2>/dev/null | awk '{print $NF}') (run 'codex' and sign in with ChatGPT)"
+  else
+    warn "Codex failed to install"; rm -rf "$tmp"; return 1
+  fi
+  rm -rf "$tmp"
+}
+
+# --- OpenCode: the newest GitHub release, checked against GitHub's SHA-256 -----------------
+# Put where OpenCode's own installer puts it (~/.opencode/bin), so 'opencode upgrade' works,
+# and linked into ~/.local/bin, which is on the PATH, so no shell files are changed.
+install_opencode_installed() { [[ -x ~/.opencode/bin/opencode ]]; }
+install_opencode() {
+  local asset=opencode-linux-x64.tar.gz tag url sum have tmp
+  grep -qw avx2 /proc/cpuinfo || asset=opencode-linux-x64-baseline.tar.gz   # build for older CPUs
+  read -r tag url sum < <(github_asset anomalyco/opencode "$asset")
+  if [[ -z $url || $sum == - ]]; then warn "could not find the newest OpenCode (no internet?): OpenCode skipped"; return 1; fi
+  have=$(~/.opencode/bin/opencode --version 2>/dev/null)
+  if [[ $have == "${tag#v}" ]]; then
+    ok "OpenCode ${tag#v} (already the newest)"
+  else
+    tmp=$(mktemp -d)
+    if ! curl -fsSL --retry 3 -o "$tmp/o.tar.gz" "$url" || ! echo "$sum  $tmp/o.tar.gz" | sha256sum -c --status \
+       || ! tar -xzf "$tmp/o.tar.gz" -C "$tmp" || [[ ! -f $tmp/opencode ]]; then
+      rm -rf "$tmp"; warn "the OpenCode download failed or did not match its checksum: OpenCode skipped"; return 1
+    fi
+    install -Dm755 "$tmp/opencode" ~/.opencode/bin/opencode
+    rm -rf "$tmp"
+    ok "OpenCode ${tag#v} in ~/.opencode/bin$([[ -n $have ]] && echo " (was $have)")"
+  fi
+  mkdir -p ~/.local/bin && ln -sfn ~/.opencode/bin/opencode ~/.local/bin/opencode
 }
 
 # --- Claude Code: Anthropic's installer (it keeps itself up to date) -----------------------
