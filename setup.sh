@@ -15,7 +15,8 @@
 #    desktop: Mint-Y-Dark-Orange theme, Mint-Y-Yaru icons, Bibata cursor with drop shadow, shake-to-grow
 #             cursor (grows up to 8x, sharp), Num Lock on, no event sounds, power button = shut down,
 #             a taskbar on EVERY monitor, each showing the apps from all monitors,
-#             Print key like Windows 11: select any area -> copied to clipboard AND saved
+#             Print key like Windows 11: select any area -> copied to clipboard AND saved,
+#             moon-over-the-horizon wallpaper
 #
 #  HOW TO USE
 #    0. In the BIOS: turn Secure Boot OFF (the CachyOS kernel and NVIDIA driver are unsigned).
@@ -54,7 +55,7 @@ step() { STEP=$((STEP + 1)); echo; echo "== $STEP. $* =="; }
 if [[ $EUID -eq 0 ]]; then
   echo "Run this as your normal user, not with sudo (it asks for your password itself)."; exit 1
 fi
-usage() { sed -n '2,35p' "${BASH_SOURCE[0]}"; exit 1; }
+usage() { sed -n '2,36p' "${BASH_SOURCE[0]}"; exit 1; }
 case $MODE in all|system|desktop|taskbar|session) ;; *) usage ;; esac
 case $SESSION in ''|x11|wayland) ;; *) usage ;; esac
 . /etc/os-release
@@ -493,6 +494,26 @@ desktop_setup() {
   # Fullscreen games skip the compositor: less input lag, more FPS
   gset org.cinnamon.muffin unredirect-fullscreen-windows true
   ok "Mint-Y-Dark-Orange, Mint-Y-Yaru icons, dark apps, Num Lock on, no event sounds"
+
+  step "Wallpaper: the moon over the horizon"
+  # Copied out of this folder, so the wallpaper stays even if the folder is deleted.
+  # "zoom" fills every monitor; the very wide picture loses a bit at the sides, the moon stays centered.
+  local wp=~/.local/share/backgrounds/over-the-horizon.png
+  if install -Dm644 "$FILES/over-the-horizonWide.png" "$wp"; then
+    gset org.cinnamon.desktop.background picture-uri "file://$wp"
+    gset org.cinnamon.desktop.background picture-options 'zoom'
+    gset org.cinnamon.desktop.background primary-color '#000000'
+    # Newer Cinnamon keeps a wallpaper per monitor in this list (one entry = same on all monitors)
+    if gsettings writable org.cinnamon.desktop.background picture-uri-list &>/dev/null; then
+      gsettings set org.cinnamon.desktop.background background-mode 'mirror'
+      gsettings set org.cinnamon.desktop.background picture-uri-list "[{'picture-uri': <'file://$wp'>,
+        'picture-options': <'zoom'>, 'color-shading-type': <'solid'>, 'primary-color': <'#000000'>,
+        'secondary-color': <'#000000'>}]"
+    fi
+    ok "wallpaper set ($wp)"
+  else
+    warn "files/over-the-horizonWide.png is missing: wallpaper left as it was"
+  fi
 
   step "Mouse: Bibata cursor with drop shadow + shake to find the pointer"
   mkdir -p ~/.local/share/icons ~/.icons/default
