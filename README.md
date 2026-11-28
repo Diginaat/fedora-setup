@@ -70,8 +70,8 @@ with an **AMD Ryzen CPU** and an **NVIDIA GPU**. It works with any number of mon
 
    ```bash
    sudo dnf install -y git
-   git clone https://github.com/Diginaat/Fedora-Cinnamon-Setup.git
-   cd Fedora-Cinnamon-Setup
+   git clone https://github.com/Diginaat/fedora-setup.git
+   cd fedora-setup
    bash setup.sh
    ```
 
