@@ -9,9 +9,10 @@
 #    system : Fedora updates, RPM Fusion, NVIDIA driver (+CUDA, +32-bit libs for Steam),
 #             NVIDIA's CUDA toolkit (nvcc ...; the driver stays RPM Fusion's),
 #             CachyOS kernel (the Fedora kernel stays in the boot menu as a fallback),
-#             kernel options, memory/disk/CPU/GPU tuning, "Performance" power profile,
-#             Steam, Lutris, Discord, Brave, GameMode, MangoHud, Claude Code,
-#             Blender (newest LTS from blender.org; running again updates it)
+#             kernel options, memory/disk/CPU/GPU tuning, "Performance" power profile
+#    apps   : you pick them from a list: Steam, Lutris, Discord, Brave, VLC, Spotify, Blender,
+#             ArtCraft Launcher, VS Code, Git + GitHub sign-in, Go, .NET, Claude Code ...
+#             The list is in apps.sh; adding an app there is one line.
 #    desktop: Mint-Y-Dark-Orange theme, Mint-Y-Yaru icons, Bibata cursor with drop shadow, shake-to-grow
 #             cursor (grows up to 8x, sharp), Num Lock on, no event sounds, power button = shut down,
 #             a taskbar on EVERY monitor, each showing the apps from all monitors,
@@ -21,25 +22,37 @@
 #  HOW TO USE
 #    0. In the BIOS: turn Secure Boot OFF (the CachyOS kernel and NVIDIA driver are unsigned).
 #    1. Install Fedora Cinnamon, log in, and plug in ALL your monitors.
-#    2. Get this folder onto the new PC (keep files/ next to setup.sh), e.g.:
+#    2. Get this folder onto the new PC (keep apps.sh and files/ next to setup.sh), e.g.:
 #         sudo dnf install -y git
-#         git clone https://github.com/Diginaat/Fedora-Cinnamon-Setup.git
-#         cd Fedora-Cinnamon-Setup
+#         git clone https://github.com/Diginaat/fedora-setup.git
+#         cd fedora-setup
 #    3. In that folder, run as your normal user (NOT with sudo):
-#         bash setup.sh            everything (15-30 min), then reboot
-#         bash setup.sh system     only drivers, kernel, tuning and apps
-#         bash setup.sh desktop    only theme, cursor and taskbars
+#         bash setup.sh            windows to pick what to set up and which apps, then it runs
+#                                  (15-30 min for everything); then reboot
+#         bash setup.sh system     only drivers, kernel and tuning
+#         bash setup.sh apps       only pick and install apps
+#                                  (or straight away: bash setup.sh apps vlc spotify ...)
+#         bash setup.sh desktop    only theme, cursor, wallpaper and taskbars
 #         bash setup.sh taskbar    only the taskbars (run again after adding a monitor)
 #         bash setup.sh session    only choose what starts at login: X11 or Wayland
 #                                  (or straight away: bash setup.sh session x11 / wayland)
+#         Add --text (bash setup.sh --text ...) to answer in the terminal instead of in windows;
+#         without a terminal question it then installs the apps ticked by default in apps.sh.
 #  Safe to run again: nothing gets added twice.
 # ==========================================================================================
 set -uo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 FILES=$HERE/files
+TEXT=false
+[[ ${1:-} == --text ]] && { TEXT=true; shift; }
 MODE=${1:-all}
-SESSION=${2:-}   # x11 or wayland; asked for when empty
+SESSION=""        # x11 or wayland; asked for when empty
+APPS_GIVEN=()     # apps named on the command line: bash setup.sh apps vlc spotify
+case $MODE in
+  session) SESSION=${2:-} ;;
+  apps)    APPS_GIVEN=("${@:2}") ;;
+esac
 
 # Same markers as ~/optimize-performance.sh, so both scripts manage the same block.
 MARK_BEGIN="# >>> optimize-performance.sh >>>"
@@ -47,19 +60,47 @@ MARK_END="# <<< optimize-performance.sh <<<"
 
 WARNINGS=()
 STEP=0
+PROGRESS=false    # true while the progress window is open
 ok()   { echo "  OK    $*"; }
 warn() { echo "  WARN  $*"; WARNINGS+=("$*"); }
-die()  { echo; echo "  ERROR $*"; exit 1; }
-step() { STEP=$((STEP + 1)); echo; echo "== $STEP. $* =="; }
+die()  {
+  echo; echo "  ERROR $*"
+  progress_end
+  $GUI && zenity --error --title="PC setup" --width=460 --text="$*" 2>/dev/null
+  exit 1
+}
+step() {
+  STEP=$((STEP + 1)); echo; echo "== $STEP. $* =="
+  # In a subshell, so a closed progress window can never stop the script
+  if $PROGRESS; then
+    local t="$STEP. $*"; t=${t//&/&amp;}; t=${t//</&lt;}; t=${t//>/&gt;}
+    ( echo "# $t" >&3 ) 2>/dev/null || PROGRESS=false
+  fi
+}
+# A small window that shows which step is running (the terminal shows the details)
+progress_start() {
+  $GUI || return 0
+  exec 3> >(zenity --progress --pulsate --no-cancel --auto-close --title="PC setup" --width=560 \
+                   --text="Starting ..." 2>/dev/null)
+  PROGRESS=true
+}
+progress_end() {
+  $PROGRESS || return 0
+  ( echo 100 >&3 ) 2>/dev/null; exec 3>&-
+  PROGRESS=false
+}
 
 if [[ $EUID -eq 0 ]]; then
   echo "Run this as your normal user, not with sudo (it asks for your password itself)."; exit 1
 fi
-usage() { sed -n '2,36p' "${BASH_SOURCE[0]}"; exit 1; }
-case $MODE in all|system|desktop|taskbar|session) ;; *) usage ;; esac
+usage() { sed -n '3,/^# =====/p' "${BASH_SOURCE[0]}" | sed '$d'; exit 1; }
+case $MODE in all|system|apps|desktop|taskbar|session) ;; *) usage ;; esac
 case $SESSION in ''|x11|wayland) ;; *) usage ;; esac
 . /etc/os-release
+GUI=false
 [[ ${ID:-} == fedora ]] || die "This script is made for Fedora (this is: ${PRETTY_NAME:-unknown})."
+[[ -f $HERE/apps.sh ]] || die "apps.sh is missing: keep it next to setup.sh."
+. "$HERE/apps.sh"
 
 HAVE_NVIDIA=false
 lspci -nn 2>/dev/null | grep -qE '\[030[02]\]: NVIDIA' && HAVE_NVIDIA=true
@@ -67,14 +108,40 @@ IN_CINNAMON=false
 [[ ${XDG_CURRENT_DESKTOP:-} == *Cinnamon* && -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] && IN_CINNAMON=true
 ON_WAYLAND=false
 [[ ${XDG_SESSION_TYPE:-} == wayland ]] && ON_WAYLAND=true
+# Windows (zenity) when there is a desktop to show them on, unless --text was given
+if ! $TEXT && [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] && command -v zenity &>/dev/null; then GUI=true; fi
 CACHY=true
+GITHUB_LOGIN=false   # set by the Git app: sign in to GitHub at the end of the run
+CHOSEN_APPS=()       # the app IDs to install (picked in choose_apps)
 
 SUDO_STARTED=false
 need_sudo() {
   $SUDO_STARTED && return
-  sudo -v || die "your password is needed for this part."
+  if ! sudo -n true 2>/dev/null; then
+    if $GUI; then
+      local pw tries=0
+      until sudo -n true 2>/dev/null; do
+        (( tries++ < 3 )) || die "your password is needed for this part."
+        pw=$(zenity --password --title="PC setup: your password" 2>/dev/null) || die "your password is needed for this part."
+        printf '%s\n' "$pw" | sudo -S -v -p '' 2>/dev/null
+      done
+      pw=""
+    else
+      sudo -v || die "your password is needed for this part."
+    fi
+  fi
   ( while kill -0 $$ 2>/dev/null; do sudo -n true 2>/dev/null; sleep 50; done ) &>/dev/null &
   SUDO_STARTED=true
+}
+
+ensure_rpmfusion() {
+  local fv; fv=$(rpm -E %fedora)
+  if ! rpm -q rpmfusion-free-release rpmfusion-nonfree-release &>/dev/null; then
+    sudo dnf -y install \
+      "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$fv.noarch.rpm" \
+      "https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$fv.noarch.rpm" \
+      || die "could not add RPM Fusion"
+  fi
 }
 
 # Versions like 7.3.5-2.cachyos1.fc45.x86_64 of every installed Fedora / CachyOS kernel
@@ -142,58 +209,6 @@ EOF
     warn "CUDA toolkit installed, but /usr/local/cuda/bin/nvcc is missing"
   fi
 }
-
-# Blender, the newest LTS (long-term support) release, from blender.org into /opt/blender.
-# Fedora's own package follows the newest release instead, and that is not always an LTS.
-# Which versions are LTS: Blender's release notes. Running again updates to the newest
-# bug-fix release of the newest LTS.
-BLENDER_DL=https://download.blender.org/release
-BLENDER_NOTES=https://developer.blender.org/docs/release_notes/
-blender_setup() {
-  local lts file ver have sum tmp
-  lts=$(curl -fsSL --max-time 30 "$BLENDER_NOTES" 2>/dev/null | grep -oE '\b[0-9]+\.[0-9]+ LTS' | sort -uV | tail -1)
-  lts=${lts% LTS}
-  if [[ -z $lts ]]; then warn "could not find out the newest Blender LTS (no internet?): Blender skipped"; return; fi
-  file=$(curl -fsSL --max-time 30 "$BLENDER_DL/Blender$lts/" 2>/dev/null \
-         | grep -oE "blender-${lts//./\\.}\.[0-9]+-linux-x64\.tar\.xz" | sort -uV | tail -1)
-  if [[ -z $file ]]; then warn "no Linux download found for Blender $lts LTS: Blender skipped"; return; fi
-  ver=${file#blender-}; ver=${ver%-linux-x64.tar.xz}
-  have=$(timeout 60 /opt/blender/blender --version 2>/dev/null | sed -n 's/^Blender \([0-9.]*\).*/\1/p' | head -1)
-  if [[ $have == "$ver" ]]; then
-    ok "Blender $ver LTS (already the newest)"
-  else
-    echo "  ...   downloading Blender $ver LTS (about 400 MB)"
-    tmp=$(mktemp -d)
-    if ! curl -fL --retry 3 --progress-bar -o "$tmp/$file" "$BLENDER_DL/Blender$lts/$file"; then
-      rm -rf "$tmp"; warn "the Blender download failed: Blender skipped"; return
-    fi
-    sum=$(curl -fsSL --max-time 30 "$BLENDER_DL/Blender$lts/blender-$ver.sha256" 2>/dev/null | awk -v f="$file" '$2 == f {print $1}')
-    if [[ -z $sum ]] || ! echo "$sum  $tmp/$file" | sha256sum -c --status; then
-      rm -rf "$tmp"; warn "the Blender download did not match its checksum: Blender skipped"; return
-    fi
-    # Unpack next to the old version, then swap, so a failure never leaves Blender half-installed
-    sudo rm -rf /opt/blender.new /opt/blender.old
-    sudo mkdir -p /opt/blender.new
-    if ! sudo tar -xJf "$tmp/$file" -C /opt/blender.new --strip-components=1 --no-same-owner; then
-      sudo rm -rf /opt/blender.new "$tmp"; warn "could not unpack Blender: Blender skipped"; return
-    fi
-    rm -rf "$tmp"
-    [[ -d /opt/blender ]] && sudo mv /opt/blender /opt/blender.old
-    sudo mv /opt/blender.new /opt/blender && sudo rm -rf /opt/blender.old
-    ok "Blender $ver LTS in /opt/blender$([[ -n $have ]] && echo " (was $have)")"
-  fi
-  sudo ln -sfn /opt/blender/blender-launcher /usr/local/bin/blender
-  sudo install -Dm644 /opt/blender/blender.svg /usr/share/icons/hicolor/scalable/apps/blender.svg
-  sudo install -Dm644 /opt/blender/blender-symbolic.svg /usr/share/icons/hicolor/symbolic/apps/blender-symbolic.svg
-  # On Wayland, Blender draws no title bar or minimize/maximize/close buttons under Cinnamon.
-  # Started through XWayland, Cinnamon draws them as for any other window (no change on X11).
-  sed 's|^Exec=blender |Exec=env WAYLAND_DISPLAY= blender |' /opt/blender/blender.desktop \
-    | sudo tee /usr/share/applications/blender.desktop >/dev/null
-  sudo gtk-update-icon-cache -qtf /usr/share/icons/hicolor &>/dev/null
-  sudo update-desktop-database -q /usr/share/applications &>/dev/null
-  ok "Blender is in the menu, and 'blender' works in a terminal"
-}
-
 # ==========================================================================================
 system_setup() {
   need_sudo
@@ -224,14 +239,8 @@ system_setup() {
   sudo dnf -y upgrade --refresh || die "the update failed. Check the internet connection and run this again."
   ok "up to date"
 
-  step "Software sources: RPM Fusion, CachyOS kernel, Brave"
-  local fv; fv=$(rpm -E %fedora)
-  if ! rpm -q rpmfusion-free-release rpmfusion-nonfree-release &>/dev/null; then
-    sudo dnf -y install \
-      "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$fv.noarch.rpm" \
-      "https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$fv.noarch.rpm" \
-      || die "could not add RPM Fusion"
-  fi
+  step "Software sources: RPM Fusion, CachyOS kernel"
+  ensure_rpmfusion
   ok "RPM Fusion (free + nonfree)"
   if $CACHY; then
     dnf copr --help &>/dev/null || sudo dnf -y install dnf5-plugins &>/dev/null
@@ -241,33 +250,13 @@ system_setup() {
       CACHY=false; warn "could not add the CachyOS kernel COPR: stayed on the Fedora kernel"
     fi
   fi
-  if [[ -f /etc/yum.repos.d/brave-browser.repo ]] || sudo dnf config-manager addrepo \
-       --from-repofile=https://brave-browser-rpm-release.s3.brave.com/brave-browser.repo &>/dev/null; then
-    ok "Brave"
-  else
-    warn "could not add the Brave repository"
-  fi
 
-  step "Apps and tools"
-  local apps=(rpmfusion-free-appstream-data rpmfusion-nonfree-appstream-data
-              steam lutris discord gamemode mangohud brave-origin
-              tuned tuned-ppd mint-y-theme mint-y-icons python3-gobject python3-cairo librsvg2 libXfixes
-              libnotify wl-clipboard)
-  sudo dnf -y install --skip-unavailable "${apps[@]}" || warn "some apps failed to install"
-  local p
-  for p in steam lutris discord gamemode mangohud brave-origin; do
-    if rpm -q "$p" &>/dev/null; then ok "$p"; else warn "$p is not installed"; fi
-  done
-  if command -v claude &>/dev/null || [[ -x ~/.local/bin/claude ]]; then
-    ok "Claude Code"
-  elif curl -fsSL https://claude.ai/install.sh | bash &>/dev/null; then
-    ok "Claude Code"
-  else
-    warn "Claude Code failed to install"
-  fi
-
-  step "Blender (newest LTS, from blender.org)"
-  blender_setup
+  step "Tools this setup uses"
+  local tools=(rpmfusion-free-appstream-data rpmfusion-nonfree-appstream-data flatpak zenity
+               tuned tuned-ppd mint-y-theme mint-y-icons python3-gobject python3-cairo librsvg2 libXfixes
+               libnotify wl-clipboard)
+  sudo dnf -y install --skip-unavailable "${tools[@]}" &>/dev/null || warn "some tools failed to install"
+  ok "${tools[*]}"
 
   if $HAVE_NVIDIA; then
     step "NVIDIA driver (RPM Fusion)"
@@ -704,6 +693,15 @@ current_session() {  # x11 or wayland: what starts at the next login
 choose_session() {
   [[ -n $SESSION ]] && return
   local def ans; def=$(current_session)
+  if $GUI; then
+    ans=$(zenity --list --radiolist --title="PC setup: login session" --width=640 --height=260 --ok-label="Next" \
+          --text="Which desktop should start when you log in?\nYou can switch later on the login screen." \
+          --column="" --column=id --column="Session" --column="" --hide-column=2 --print-column=2 \
+          "$([[ $def == x11 ]] && echo TRUE || echo FALSE)" x11 "X11" "Everything this script sets up works (recommended)" \
+          "$([[ $def == wayland ]] && echo TRUE || echo FALSE)" wayland "Wayland" "Newer. Not working there yet: NVIDIA PowerMizer" \
+          2>/dev/null) || cancelled
+    SESSION=${ans:-$def}; return
+  fi
   if [[ ! -t 0 ]]; then SESSION=$def; return; fi   # not run from a terminal: keep what is set
   echo
   echo "Which desktop should start when you log in?"
@@ -854,16 +852,107 @@ PY
 }
 
 # ==========================================================================================
-finish() {
-  echo
-  if (( ${#WARNINGS[@]} )); then
-    echo "== Finished with ${#WARNINGS[@]} warning(s): =="
-    printf '  - %s\n' "${WARNINGS[@]}"
-  else
-    echo "== Finished without problems =="
+# The questions, all asked at the start so a long run never waits for an answer halfway.
+cancelled() { echo "Cancelled: nothing was changed."; exit 0; }
+PARTS=""                      # the parts that run, e.g. " system apps desktop taskbar session "
+has() { [[ $PARTS == *" $1 "* ]]; }
+
+choose_parts() {
+  case $MODE in
+    all)     ;;
+    desktop) PARTS=" desktop taskbar session "; return ;;
+    *)       PARTS=" $MODE "; return ;;
+  esac
+  PARTS=" system apps session "
+  $IN_CINNAMON && PARTS=" system apps desktop taskbar session "
+  $GUI || return 0
+  local rows=(TRUE system "System" "Fedora updates, NVIDIA driver, CachyOS kernel, speed tuning"
+              TRUE apps   "Apps"   "You pick them on the next screen")
+  if $IN_CINNAMON; then
+    rows+=(TRUE desktop "Desktop" "Theme, icons, cursor, wallpaper, Print key screenshots"
+           TRUE taskbar "Taskbars" "A taskbar on every monitor")
   fi
-  [[ $MODE == all || $MODE == system ]] || return 0
-  cat <<'EOF'
+  rows+=(TRUE session "Login session" "X11 or Wayland (you choose next)")
+  local out
+  out=$(zenity --list --checklist --title="PC setup" --width=680 --height=380 --ok-label="Next" \
+        --text="<b>What should be set up?</b>\nEverything is safe to run again: nothing gets added twice." \
+        --column="" --column=id --column="Part" --column="What it does" --hide-column=2 --print-column=2 \
+        --separator=" " "${rows[@]}" 2>/dev/null) || cancelled
+  [[ -n $out ]] || cancelled
+  PARTS=" $out "
+}
+
+choose_apps() {
+  CHOSEN_APPS=()
+  catalog
+  local id
+  if (( ${#APPS_GIVEN[@]} )); then
+    for id in "${APPS_GIVEN[@]}"; do
+      [[ -v APP_NAME[$id] ]] || die "unknown app '$id'. The apps are: ${APP_IDS[*]}"
+    done
+    CHOSEN_APPS=("${APPS_GIVEN[@]}"); return
+  fi
+  if ! $GUI; then
+    for id in "${APP_IDS[@]}"; do [[ ${APP_DEFAULT[$id]} == on ]] && CHOSEN_APPS+=("$id"); done
+    return
+  fi
+  local rows=() tick out
+  for id in "${APP_IDS[@]}"; do
+    tick=FALSE; [[ ${APP_DEFAULT[$id]} == on ]] && tick=TRUE
+    rows+=("$tick" "$id" "${APP_GROUP[$id]}" "${APP_NAME[$id]}" "${APP_DESC[$id]}"
+           "$(app_installed "$id" && echo installed)")
+  done
+  out=$(zenity --list --checklist --title="PC setup: apps" --width=980 --height=640 --ok-label="Next" \
+        --text="<b>Tick the apps to install.</b>\nTicked apps that are installed already get updated where possible. Unticking never removes anything." \
+        --column="" --column=id --column="Group" --column="App" --column="What it is" --column="" \
+        --hide-column=2 --print-column=2 --separator=" " "${rows[@]}" 2>/dev/null) || cancelled
+  read -ra CHOSEN_APPS <<<"$out"
+}
+
+# Name and email for git commits, when Git is chosen and git does not know them yet
+ask_git_identity() {
+  [[ " ${CHOSEN_APPS[*]} " == *" git "* ]] || return 0
+  GIT_NAME=$(git config --global user.name 2>/dev/null); GIT_EMAIL=$(git config --global user.email 2>/dev/null)
+  [[ -n $GIT_NAME && -n $GIT_EMAIL ]] && return 0
+  if $GUI; then
+    local out
+    out=$(zenity --forms --title="PC setup: Git" --width=460 --ok-label="Next" --separator=$'\t' \
+          --text="Your name and email for git commits\n(GitHub shows them on your commits)" \
+          --add-entry="Name" --add-entry="Email" 2>/dev/null) || return 0
+    IFS=$'\t' read -r GIT_NAME GIT_EMAIL <<<"$out"
+  elif [[ -t 0 ]]; then
+    read -rp "Your name for git commits: " GIT_NAME
+    read -rp "Your email for git commits: " GIT_EMAIL
+  fi
+}
+
+confirm_start() {
+  $GUI || return 0
+  local list="" id
+  has system  && list+="\n  •  System: updates, drivers, kernel, tuning"
+  if has apps; then
+    list+="\n  •  ${#CHOSEN_APPS[@]} app(s)"
+    for id in "${CHOSEN_APPS[@]}"; do list+="\n        ${APP_NAME[$id]}"; done
+  fi
+  has desktop && list+="\n  •  Desktop look"
+  has taskbar && list+="\n  •  Taskbars"
+  has session && list+="\n  •  Login session: $([[ $SESSION == wayland ]] && echo Wayland || echo X11)"
+  list=${list//&/&amp;}
+  zenity --question --title="PC setup" --width=460 --ok-label="Start" --cancel-label="Cancel" \
+    --text="<b>Ready to set up:</b>\n$list\n\nThis can take a while (15-30 min for everything).\nThe terminal shows the details." \
+    2>/dev/null || cancelled
+}
+
+# ==========================================================================================
+finish() {
+  local msg
+  if (( ${#WARNINGS[@]} )); then
+    msg="== Finished with ${#WARNINGS[@]} warning(s): =="$'\n'"$(printf '  - %s\n' "${WARNINGS[@]}")"
+  else
+    msg="== Finished without problems =="
+  fi
+  if has system; then
+    msg+=$'\n'$(cat <<'EOF'
 
 REBOOT NOW to start the CachyOS kernel and the NVIDIA driver.
 
@@ -882,23 +971,39 @@ CHECK AFTER THE REBOOT:
   udevadm info -e | grep CONFIGURED_SPEED                    -> your RAM's rated speed
 
 New monitor later? In this folder run:  bash setup.sh taskbar
+More apps later? In this folder run:    bash setup.sh apps
 In Steam, per game:  Properties > Launch Options:  gamemoderun %command%
 EOF
+)
+  fi
+  echo; echo "$msg"
+  $GUI || return 0
+  zenity --text-info --title="PC setup: finished" --width=760 --height=560 <<<"$msg" 2>/dev/null
+  if has system; then
+    zenity --question --title="PC setup" --width=420 --ok-label="Reboot now" --cancel-label="Later" \
+      --text="Reboot now to start the new kernel and driver?" 2>/dev/null && systemctl reboot
+  fi
 }
 
-case $MODE in
-  all)
-    choose_session
-    system_setup
-    if $IN_CINNAMON; then desktop_setup; taskbar_setup
-    else warn "not inside a Cinnamon desktop: desktop and taskbars skipped (log in to Cinnamon, then: bash $0 desktop)"; fi
-    session_setup ;;
-  system)  system_setup ;;
-  session) choose_session; session_setup ;;
-  desktop|taskbar)
-    $IN_CINNAMON || die "run this from a terminal inside the Cinnamon desktop."
-    if [[ $MODE == desktop ]]; then choose_session; desktop_setup; fi
-    taskbar_setup
-    [[ $MODE == desktop ]] && session_setup ;;
-esac
+if [[ $MODE == desktop || $MODE == taskbar ]] && ! $IN_CINNAMON; then
+  die "run this from a terminal inside the Cinnamon desktop."
+fi
+choose_parts
+has apps    && choose_apps
+ask_git_identity
+has session && choose_session
+confirm_start
+if has system || has apps || has desktop; then need_sudo; fi
+
+progress_start
+if [[ $MODE == all ]] && ! $IN_CINNAMON; then
+  warn "not inside a Cinnamon desktop: desktop and taskbars skipped (log in to Cinnamon, then: bash $0 desktop)"
+fi
+has system  && system_setup
+has apps    && apps_setup
+has desktop && desktop_setup
+has taskbar && taskbar_setup
+has session && session_setup
+progress_end
+$GITHUB_LOGIN && github_login
 finish

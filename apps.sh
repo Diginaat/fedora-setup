@@ -1,0 +1,360 @@
+# shellcheck shell=bash
+# ==========================================================================================
+#  pc-setup/apps.sh  -  the software you can pick in setup.sh (setup.sh reads this file)
+#
+#  TO ADD AN APP: add one line to catalog() below. It shows up in the list right away.
+#
+#    app  ID  GROUP  DEFAULT  "Name"  "What it is"  HOW  WHAT...
+#
+#    ID       short name, no spaces (also used as: bash setup.sh apps ID ID ...)
+#    GROUP    the group it is listed under, e.g. Games, Internet, Media, Creative, Development
+#    DEFAULT  on = ticked when the list opens, off = not ticked
+#    HOW and WHAT:
+#      dnf      PACKAGE...              packages from Fedora or RPM Fusion
+#      repo     REPO-FILE-URL PACKAGE...  add that .repo file first, then install the packages
+#      flatpak  APP-ID                  from Flathub (the ID is in the address on flathub.org)
+#      github   OWNER/REPO PACKAGE      the newest x86_64 .rpm from that GitHub project's releases,
+#                                       checked against the SHA-256 GitHub keeps for it;
+#                                       PACKAGE is the package name inside the .rpm
+#      run      FUNCTION [ARGS]         your own install function (see the examples below);
+#                                       if FUNCTION_installed exists, it tells the list whether the
+#                                       app is installed already
+#
+#  Ticking an app that is installed already updates it where that makes sense.
+#  Unticking an app never removes it.
+# ==========================================================================================
+
+catalog() {
+  #   ID         GROUP        DEFAULT  "Name"                  "What it is"                                   HOW      WHAT
+  app steam      Games        on   "Steam"                     "Game store and launcher"                      dnf      steam
+  app lutris     Games        on   "Lutris"                    "Runs games from other stores (Epic, GOG...)"  dnf      lutris
+  app gamemode   Games        on   "GameMode + MangoHud"       "Game performance mode and FPS overlay"        dnf      gamemode mangohud
+  app brave      Internet     on   "Brave Origin"              "Web browser"                                  repo     https://brave-browser-rpm-release.s3.brave.com/brave-browser.repo brave-origin
+  app discord    Internet     on   "Discord"                   "Chat and voice calls"                         dnf      discord
+  app vlc        Media        on   "VLC"                       "Plays any video or music file"                dnf      vlc
+  app spotify    Media        on   "Spotify"                   "Music streaming"                              flatpak  com.spotify.Client
+  app blender    Creative     on   "Blender"                   "3D modelling and animation (newest LTS)"      run      install_blender
+  app artcraft   Creative     on   "ArtCraft Launcher"         "Installs, updates and opens the ArtCraft apps" github  storytold/craft-launcher artcraft-launcher
+  app sculptforge Creative    on   "SculptForge"               "3D sculpting for VFX, animation and games"    github   islandmed/SculptForge sculptforge
+  app vscode     Development  on   "Visual Studio Code"        "Code editor from Microsoft"                   run      install_vscode
+  app git        Development  on   "Git + GitHub sign-in"      "Git, the GitHub CLI, and signing in to GitHub" run     install_git
+  app go         Development  on   "Go"                        "The Go programming language (newest)"         run      install_go
+  dotnet_apps    # .NET: the newest LTS and the two versions before it, read from Microsoft's list
+  app claude     Development  on   "Claude Code"               "AI coding assistant in the terminal"          run      install_claude
+}
+
+# ==========================================================================================
+#  The machinery behind the list. Nothing below needs changing to add an app.
+# ==========================================================================================
+APP_IDS=()
+declare -A APP_GROUP APP_DEFAULT APP_NAME APP_DESC APP_HOW APP_WHAT
+app() {
+  local id=$1
+  APP_IDS+=("$id")
+  APP_GROUP[$id]=$2; APP_DEFAULT[$id]=$3; APP_NAME[$id]=$4; APP_DESC[$id]=$5; APP_HOW[$id]=$6
+  shift 6; APP_WHAT[$id]="$*"
+}
+
+app_installed() {  # ID
+  local id=$1 what; read -ra what <<<"${APP_WHAT[$id]}"
+  case ${APP_HOW[$id]} in
+    dnf)     rpm -q "${what[@]}" &>/dev/null ;;
+    repo)    rpm -q "${what[@]:1}" &>/dev/null ;;
+    flatpak) flatpak info "${what[0]}" &>/dev/null ;;
+    github)  rpm -q "${what[1]}" &>/dev/null ;;
+    run)     declare -F "${what[0]}_installed" >/dev/null && "${what[0]}_installed" "${what[@]:1}" ;;
+    *)       return 1 ;;
+  esac
+}
+
+app_install() {  # ID
+  local id=$1 what f; read -ra what <<<"${APP_WHAT[$id]}"
+  case ${APP_HOW[$id]} in
+    dnf)
+      sudo dnf -y install "${what[@]}" ;;
+    repo)
+      f=/etc/yum.repos.d/${what[0]##*/}
+      if [[ ! -f $f ]] && ! sudo dnf config-manager addrepo --from-repofile="${what[0]}" &>/dev/null; then
+        warn "${APP_NAME[$id]}: could not add its repository"; return 1
+      fi
+      sudo dnf -y install "${what[@]:1}" ;;
+    flatpak)
+      ensure_flathub || return 1
+      sudo flatpak install -y --noninteractive flathub "${what[0]}" ;;
+    github)
+      install_github_rpm "${what[@]}" ;;
+    run)
+      "${what[@]}" ;;
+    *)
+      warn "${APP_NAME[$id]}: unknown HOW '${APP_HOW[$id]}' in apps.sh"; return 1 ;;
+  esac
+}
+
+apps_setup() {  # installs CHOSEN_APPS
+  local id n=0
+  (( ${#CHOSEN_APPS[@]} )) || { step "Apps"; ok "none chosen"; return; }
+  need_sudo
+  ensure_rpmfusion
+  for id in "${CHOSEN_APPS[@]}"; do
+    n=$((n + 1))
+    step "App $n of ${#CHOSEN_APPS[@]}: ${APP_NAME[$id]}"
+    if app_install "$id" && app_installed "$id"; then
+      [[ ${APP_HOW[$id]} == run ]] || ok "${APP_NAME[$id]}"
+    elif [[ ${APP_HOW[$id]} != run ]]; then
+      warn "${APP_NAME[$id]} did not install"
+    fi
+  done
+}
+
+ensure_flathub() {
+  sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo &>/dev/null
+  # Fedora may have added Flathub switched off or filtered down to a few apps: turn it fully on
+  sudo flatpak remote-modify --enable --no-filter flathub &>/dev/null
+  flatpak remotes --system 2>/dev/null | grep -q '^flathub' || { warn "could not add Flathub"; return 1; }
+}
+
+# The newest x86_64 .rpm of a GitHub project, checked against the SHA-256 GitHub keeps for it
+install_github_rpm() {  # OWNER/REPO PACKAGE
+  local repo=$1 pkg=$2 info tag file url sum ver have tmp
+  info=$(curl -fsSL --max-time 30 "https://api.github.com/repos/$repo/releases/latest" 2>/dev/null | python3 -c '
+import json, re, sys
+r = json.load(sys.stdin)
+for a in r.get("assets", []):
+    if re.search(r"(x86_64|amd64)\.rpm$", a["name"]):
+        print(r["tag_name"], a["name"], a["browser_download_url"], (a.get("digest") or "-").removeprefix("sha256:"))
+        break
+' 2>/dev/null)
+  read -r tag file url sum <<<"$info"
+  if [[ -z $file ]]; then warn "$repo: no x86_64 .rpm in its newest GitHub release"; return 1; fi
+  ver=${tag#v}
+  have=$(rpm -q --qf '%{VERSION}' "$pkg" 2>/dev/null) || have=""
+  if [[ $have == "$ver" ]]; then ok "$pkg $ver (already the newest)"; return 0; fi
+  if [[ $sum == - ]]; then warn "$repo: GitHub has no checksum for $file, so it was not installed"; return 1; fi
+  tmp=$(mktemp -d)
+  if ! curl -fsSL --retry 3 -o "$tmp/$file" "$url" || ! echo "$sum  $tmp/$file" | sha256sum -c --status; then
+    rm -rf "$tmp"; warn "$repo: the download failed or did not match its checksum"; return 1
+  fi
+  sudo dnf -y install "$tmp/$file"; local rc=$?
+  rm -rf "$tmp"
+  (( rc == 0 )) && ok "$pkg $ver from github.com/$repo$([[ -n $have ]] && echo " (was $have)")"
+  return $rc
+}
+
+# ==========================================================================================
+#  Install functions for the "run" apps
+# ==========================================================================================
+
+# --- Blender: the newest LTS release from blender.org, in /opt/blender ---------------------
+# Fedora's own package follows the newest release instead, and that is not always an LTS.
+# Which versions are LTS: Blender's release notes.
+BLENDER_DL=https://download.blender.org/release
+BLENDER_NOTES=https://developer.blender.org/docs/release_notes/
+install_blender_installed() { [[ -x /opt/blender/blender ]]; }
+install_blender() {
+  local lts file ver have sum tmp
+  lts=$(curl -fsSL --max-time 30 "$BLENDER_NOTES" 2>/dev/null | grep -oE '\b[0-9]+\.[0-9]+ LTS' | sort -uV | tail -1)
+  lts=${lts% LTS}
+  if [[ -z $lts ]]; then warn "could not find out the newest Blender LTS (no internet?): Blender skipped"; return 1; fi
+  file=$(curl -fsSL --max-time 30 "$BLENDER_DL/Blender$lts/" 2>/dev/null \
+         | grep -oE "blender-${lts//./\\.}\.[0-9]+-linux-x64\.tar\.xz" | sort -uV | tail -1)
+  if [[ -z $file ]]; then warn "no Linux download found for Blender $lts LTS: Blender skipped"; return 1; fi
+  ver=${file#blender-}; ver=${ver%-linux-x64.tar.xz}
+  have=$(timeout 60 /opt/blender/blender --version 2>/dev/null | sed -n 's/^Blender \([0-9.]*\).*/\1/p' | head -1)
+  if [[ $have == "$ver" ]]; then
+    ok "Blender $ver LTS (already the newest)"
+  else
+    echo "  ...   downloading Blender $ver LTS (about 400 MB)"
+    tmp=$(mktemp -d)
+    if ! curl -fL --retry 3 --progress-bar -o "$tmp/$file" "$BLENDER_DL/Blender$lts/$file"; then
+      rm -rf "$tmp"; warn "the Blender download failed: Blender skipped"; return 1
+    fi
+    sum=$(curl -fsSL --max-time 30 "$BLENDER_DL/Blender$lts/blender-$ver.sha256" 2>/dev/null | awk -v f="$file" '$2 == f {print $1}')
+    if [[ -z $sum ]] || ! echo "$sum  $tmp/$file" | sha256sum -c --status; then
+      rm -rf "$tmp"; warn "the Blender download did not match its checksum: Blender skipped"; return 1
+    fi
+    # Unpack next to the old version, then swap, so a failure never leaves Blender half-installed
+    sudo rm -rf /opt/blender.new /opt/blender.old
+    sudo mkdir -p /opt/blender.new
+    if ! sudo tar -xJf "$tmp/$file" -C /opt/blender.new --strip-components=1 --no-same-owner; then
+      sudo rm -rf /opt/blender.new "$tmp"; warn "could not unpack Blender: Blender skipped"; return 1
+    fi
+    rm -rf "$tmp"
+    [[ -d /opt/blender ]] && sudo mv /opt/blender /opt/blender.old
+    sudo mv /opt/blender.new /opt/blender && sudo rm -rf /opt/blender.old
+    ok "Blender $ver LTS in /opt/blender$([[ -n $have ]] && echo " (was $have)")"
+  fi
+  sudo ln -sfn /opt/blender/blender-launcher /usr/local/bin/blender
+  sudo install -Dm644 /opt/blender/blender.svg /usr/share/icons/hicolor/scalable/apps/blender.svg
+  sudo install -Dm644 /opt/blender/blender-symbolic.svg /usr/share/icons/hicolor/symbolic/apps/blender-symbolic.svg
+  # On Wayland, Blender draws no title bar or minimize/maximize/close buttons under Cinnamon.
+  # Started through XWayland, Cinnamon draws them as for any other window (no change on X11).
+  sed 's|^Exec=blender |Exec=env WAYLAND_DISPLAY= blender |' /opt/blender/blender.desktop \
+    | sudo tee /usr/share/applications/blender.desktop >/dev/null
+  sudo gtk-update-icon-cache -qtf /usr/share/icons/hicolor &>/dev/null
+  sudo update-desktop-database -q /usr/share/applications &>/dev/null
+  ok "Blender is in the menu, and 'blender' works in a terminal"
+}
+
+# --- Visual Studio Code: Microsoft's repository, with signature checks on ------------------
+# (Microsoft's ready-made config.repo turns the checks off, so this writes its own.)
+install_vscode_installed() { rpm -q code &>/dev/null; }
+install_vscode() {
+  sudo rpm --import https://packages.microsoft.com/keys/microsoft.asc \
+    || { warn "could not get Microsoft's signing key: VS Code skipped"; return 1; }
+  sudo tee /etc/yum.repos.d/vscode.repo >/dev/null <<'EOF'
+[code]
+name=Visual Studio Code
+baseurl=https://packages.microsoft.com/yumrepos/vscode
+enabled=1
+autorefresh=1
+type=rpm-md
+gpgcheck=1
+gpgkey=https://packages.microsoft.com/keys/microsoft.asc
+EOF
+  if sudo dnf -y install code; then ok "Visual Studio Code ($(rpm -q --qf '%{VERSION}' code))"
+  else warn "Visual Studio Code did not install"; return 1; fi
+}
+
+# --- Git + GitHub CLI; your name/email for commits; GitHub sign-in at the end of the run ---
+# GIT_NAME / GIT_EMAIL are asked for at the start (setup.sh), so a long run never waits halfway.
+install_git_installed() { rpm -q git gh &>/dev/null; }
+install_git() {
+  sudo dnf -y install git gh || { warn "git / GitHub CLI did not install"; return 1; }
+  [[ -n ${GIT_NAME:-} ]]  && git config --global user.name "$GIT_NAME"
+  [[ -n ${GIT_EMAIL:-} ]] && git config --global user.email "$GIT_EMAIL"
+  ok "git $(git --version | awk '{print $3}'), GitHub CLI $(gh --version | awk 'NR==1{print $3}')"
+  local who; who=$(git config --global user.name)
+  if [[ -n $who ]]; then ok "commits are made as: $who <$(git config --global user.email)>"
+  else warn "git has no name/email yet: git config --global user.name \"Your Name\" (and user.email)"; fi
+  GITHUB_LOGIN=true   # done by github_login, after everything else, so nothing waits on it
+}
+
+# Sign in to GitHub in the browser; git then uses that sign-in for github.com (push, clone ...)
+github_login() {
+  step "Sign in to GitHub"
+  if gh auth status &>/dev/null; then
+    ok "already signed in as $(gh api user -q .login 2>/dev/null || echo '?')"
+  elif [[ -t 0 && -t 1 ]] && ! $GUI; then
+    gh auth login --hostname github.com --git-protocol https --web
+  elif $GUI; then
+    local log pid code="" n=0
+    log=$(mktemp)
+    echo | gh auth login --hostname github.com --git-protocol https --web >"$log" 2>&1 &
+    pid=$!
+    while [[ -z $code ]] && (( n++ < 40 )) && kill -0 "$pid" 2>/dev/null; do
+      sleep 0.5; code=$(grep -oE '\b[A-Z0-9]{4}-[A-Z0-9]{4}\b' "$log" | head -1)
+    done
+    if [[ -n $code ]]; then
+      xdg-open https://github.com/login/device &>/dev/null &
+      # The window closes by itself once GitHub confirms; Cancel stops the sign-in
+      ( tail --pid="$pid" -f /dev/null; echo 100 ) | zenity --progress --pulsate --auto-close \
+          --title="Sign in to GitHub" --width=480 \
+          --text="GitHub opened in your browser.\n\nEnter this code there (it is already copied):\n\n<span size='x-large' weight='bold'>$code</span>\n\nThis window closes when you are signed in." \
+        || kill "$pid" 2>/dev/null
+    fi
+    wait "$pid" 2>/dev/null
+    rm -f "$log"
+  fi
+  if gh auth status &>/dev/null; then
+    gh auth setup-git && ok "signed in as $(gh api user -q .login 2>/dev/null); git uses it for github.com"
+  else
+    warn "not signed in to GitHub: run  gh auth login  in a terminal"
+  fi
+}
+
+# --- Go: the newest release from go.dev, in /usr/local/go ------------------------------------
+install_go_installed() { [[ -x /usr/local/go/bin/go ]]; }
+install_go() {
+  local ver file sum have tmp
+  read -r ver file sum < <(curl -fsSL --max-time 30 'https://go.dev/dl/?mode=json' 2>/dev/null | python3 -c '
+import json, sys
+r = json.load(sys.stdin)[0]
+f = next(f for f in r["files"] if f["os"] == "linux" and f["arch"] == "amd64" and f["kind"] == "archive")
+print(r["version"], f["filename"], f["sha256"])
+' 2>/dev/null)
+  if [[ -z $file ]]; then warn "could not find the newest Go (no internet?): Go skipped"; return 1; fi
+  have=$(/usr/local/go/bin/go env GOVERSION 2>/dev/null)
+  if [[ $have == "$ver" ]]; then
+    ok "Go ${ver#go} (already the newest)"
+  else
+    tmp=$(mktemp -d)
+    if ! curl -fsSL --retry 3 -o "$tmp/$file" "https://go.dev/dl/$file" || ! echo "$sum  $tmp/$file" | sha256sum -c --status; then
+      rm -rf "$tmp"; warn "the Go download failed or did not match its checksum: Go skipped"; return 1
+    fi
+    sudo rm -rf /usr/local/go.new /usr/local/go.old
+    sudo mkdir -p /usr/local/go.new
+    if ! sudo tar -xzf "$tmp/$file" -C /usr/local/go.new --strip-components=1 --no-same-owner; then
+      sudo rm -rf /usr/local/go.new "$tmp"; warn "could not unpack Go: Go skipped"; return 1
+    fi
+    rm -rf "$tmp"
+    [[ -d /usr/local/go ]] && sudo mv /usr/local/go /usr/local/go.old
+    sudo mv /usr/local/go.new /usr/local/go && sudo rm -rf /usr/local/go.old
+    ok "Go ${ver#go} in /usr/local/go$([[ -n $have ]] && echo " (was ${have#go})")"
+  fi
+  sudo tee /etc/profile.d/go.sh >/dev/null <<'EOF'
+# Managed by pc-setup/setup.sh: Go (go, gofmt) and the programs you install with "go install"
+for d in /usr/local/go/bin "$HOME/go/bin"; do
+  case ":$PATH:" in *":$d:"*) ;; *) PATH=$PATH:$d ;; esac
+done
+EOF
+  sudo ln -sfn /usr/local/go/bin/go /usr/local/bin/go
+  sudo ln -sfn /usr/local/go/bin/gofmt /usr/local/bin/gofmt
+  ok "'go' works in a terminal now; ~/go/bin is on the PATH after the next login"
+}
+
+# --- .NET SDKs (C#): Microsoft's install script, all versions side by side in /opt/dotnet ----
+# The list offers the newest LTS and the two versions before it. Versions Microsoft no longer
+# supports are listed too, but not ticked.
+DOTNET_INDEX=https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/releases-index.json
+dotnet_apps() {
+  local rows v type phase eol def desc
+  rows=$(curl -fsSL --max-time 15 "$DOTNET_INDEX" 2>/dev/null | python3 -c '
+import json, sys
+rel = json.load(sys.stdin)["releases-index"]
+i = next(i for i, r in enumerate(rel) if r["release-type"] == "lts" and r["support-phase"] in ("active", "maintenance"))
+for r in rel[i:i + 3]:
+    print(r["channel-version"], r["release-type"].upper(), r["support-phase"], r.get("eol-date") or "-")
+' 2>/dev/null)
+  [[ -n $rows ]] || rows=$'10.0 LTS ? -\n9.0 STS ? -\n8.0 LTS ? -'   # offline: the versions of late 2026
+  while read -r v type phase eol; do
+    case $phase in
+      active|maintenance) def=on;  desc="C# and .NET; supported until $eol" ;;
+      eol)                def=off; desc="C# and .NET; NO LONGER SUPPORTED since $eol" ;;
+      *)                  def=off; desc="C# and .NET" ;;
+    esac
+    app "dotnet${v%.0}" Development "$def" ".NET ${v%.0} SDK ($type)" "$desc" run install_dotnet "$v"
+  done <<<"$rows"
+}
+install_dotnet_installed() { /opt/dotnet/dotnet --list-sdks 2>/dev/null | grep -q "^${1//./\\.}\."; }
+install_dotnet() {  # CHANNEL like 10.0
+  local ch=$1 tmp
+  sudo dnf -y install libicu krb5-libs openssl-libs zlib &>/dev/null
+  tmp=$(mktemp -d)
+  if ! curl -fsSL --retry 3 -o "$tmp/dotnet-install.sh" https://dot.net/v1/dotnet-install.sh; then
+    rm -rf "$tmp"; warn "could not get Microsoft's .NET install script: .NET $ch skipped"; return 1
+  fi
+  # Installs (or updates to) the newest SDK of that version; other versions stay
+  sudo bash "$tmp/dotnet-install.sh" --channel "$ch" --install-dir /opt/dotnet --no-path >/dev/null
+  rm -rf "$tmp"
+  if ! install_dotnet_installed "$ch"; then warn ".NET $ch SDK did not install"; return 1; fi
+  sudo tee /etc/profile.d/dotnet.sh >/dev/null <<'EOF'
+# Managed by pc-setup/setup.sh: .NET SDKs in /opt/dotnet, and the tools you add with "dotnet tool install -g"
+export DOTNET_ROOT=/opt/dotnet
+for d in /opt/dotnet "$HOME/.dotnet/tools"; do
+  case ":$PATH:" in *":$d:"*) ;; *) PATH=$PATH:$d ;; esac
+done
+EOF
+  sudo ln -sfn /opt/dotnet/dotnet /usr/local/bin/dotnet
+  ok ".NET SDK $(/opt/dotnet/dotnet --list-sdks | awk -v c="$ch." 'index($1, c) == 1 {v = $1} END {print v}') in /opt/dotnet"
+}
+
+# --- Claude Code: Anthropic's installer (it keeps itself up to date) -----------------------
+install_claude_installed() { command -v claude &>/dev/null || [[ -x ~/.local/bin/claude ]]; }
+install_claude() {
+  if install_claude_installed; then ok "Claude Code (installed; it updates itself)"; return 0; fi
+  if curl -fsSL https://claude.ai/install.sh | bash &>/dev/null && install_claude_installed; then
+    ok "Claude Code"
+  else
+    warn "Claude Code failed to install"; return 1
+  fi
+}

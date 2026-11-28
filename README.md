@@ -24,8 +24,29 @@ with an **AMD Ryzen CPU** and an **NVIDIA GPU**. It works with any number of mon
   and PowerMizer "Prefer Maximum Performance"
 - "Performance" power profile (tuned `throughput-performance`)
 - Turns off services a gaming desktop doesn't use
-- Apps: Steam, Lutris, Discord, Brave, GameMode, MangoHud, Claude Code, and Blender (the newest
-  LTS release from blender.org, in `/opt/blender`; running the script again updates it)
+
+**Apps** (you tick the ones you want in a list; see [Adding an app](#adding-an-app))
+
+| Group | App | From |
+|---|---|---|
+| Games | Steam, Lutris, GameMode + MangoHud | RPM Fusion / Fedora |
+| Internet | Brave Origin | Brave's repository |
+| Internet | Discord | RPM Fusion |
+| Media | VLC | Fedora |
+| Media | Spotify | Flathub |
+| Creative | Blender, newest LTS | blender.org, in `/opt/blender` (checksum-verified) |
+| Creative | ArtCraft Launcher, newest | [storytold/craft-launcher](https://github.com/storytold/craft-launcher) releases |
+| Creative | SculptForge, newest | [islandmed/SculptForge](https://github.com/islandmed/SculptForge) releases |
+| Development | Visual Studio Code | Microsoft's repository (signature-checked) |
+| Development | Git + GitHub CLI, then sign in to GitHub in the browser; git uses that sign-in | Fedora |
+| Development | Go, newest | go.dev, in `/usr/local/go` (checksum-verified) |
+| Development | .NET SDKs: the newest LTS and the two versions before it (now 10, 9 and 8) | Microsoft, side by side in `/opt/dotnet` |
+| Development | Claude Code | Anthropic's installer |
+
+The .NET versions come from Microsoft's own list, so they move along by themselves. Versions
+Microsoft no longer supports (.NET 9 and 8 since 10 November 2026) are listed but not ticked.
+Ticking an app that is installed already updates it where that makes sense (Blender, Go, .NET,
+the GitHub apps); unticking an app never removes it.
 
 **Desktop**
 - Mint-Y-Dark-Orange theme, Mint-Y-Yaru icons, dark mode
@@ -78,19 +99,48 @@ with an **AMD Ryzen CPU** and an **NVIDIA GPU**. It works with any number of mon
    bash setup.sh
    ```
 
-   It takes about 15-30 minutes. Reboot when it's done.
+   Windows open to choose what to set up, which apps to install, and X11 or Wayland. Then it
+   runs, with a small window showing the current step (the terminal shows the details), and at
+   the end it shows a summary and offers to reboot. Everything is asked at the start, so you
+   can walk away while it works. Everything takes about 15-30 minutes.
 
 You can also run one part at a time:
 
 | Command | What it does |
 |---|---|
-| `bash setup.sh` | everything |
-| `bash setup.sh system` | updates, drivers, kernel, tuning and apps |
-| `bash setup.sh desktop` | theme, cursor and taskbars |
+| `bash setup.sh` | choose what to set up (windows), then run it |
+| `bash setup.sh system` | updates, drivers, kernel and tuning |
+| `bash setup.sh apps` | pick and install apps (`apps vlc spotify ...` installs those straight away) |
+| `bash setup.sh desktop` | theme, cursor, wallpaper and taskbars |
 | `bash setup.sh taskbar` | only the taskbars (run again after adding a monitor) |
 | `bash setup.sh session` | only choose what starts at login: X11 or Wayland (`session x11` / `session wayland` skips the question) |
 
+Add `--text` (for example `bash setup.sh --text`) to answer in the terminal instead of in
+windows. In that mode it installs the apps that are ticked by default in `apps.sh`.
+
 It is safe to run again: nothing gets added twice.
+
+## Adding an app
+
+All apps are in [`apps.sh`](apps.sh). Adding one is one line in its `catalog` list:
+
+```bash
+#   ID         GROUP        DEFAULT  "Name"            "What it is"                  HOW      WHAT
+app obs        Media        on   "OBS Studio"          "Screen recording and streaming" flatpak com.obsproject.Studio
+app htop       Tools        off  "htop"                "See what uses the CPU"       dnf      htop
+app myapp      Creative     on   "My App"              "Something from GitHub"       github   owner/repo package-name
+```
+
+| HOW | WHAT | Installs |
+|---|---|---|
+| `dnf` | packages | from Fedora or RPM Fusion |
+| `repo` | a `.repo` file URL, then packages | adds that repository, then installs from it |
+| `flatpak` | the Flathub ID | from Flathub |
+| `github` | `owner/repo` and the package name inside the `.rpm` | the newest x86_64 `.rpm` of that project's GitHub releases, checked against the SHA-256 GitHub keeps for it |
+| `run` | a function name (and arguments) | your own install function in `apps.sh`; the Blender, Go, .NET and VS Code ones are examples |
+
+`DEFAULT` is `on` (ticked when the list opens) or `off`. The new app appears in the list the next
+time you run `bash setup.sh` or `bash setup.sh apps`.
 
 ## X11 or Wayland
 
