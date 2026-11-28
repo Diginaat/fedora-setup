@@ -7,6 +7,7 @@
 #
 #  WHAT IT SETS UP
 #    system : Fedora updates, RPM Fusion, NVIDIA driver (+CUDA, +32-bit libs for Steam),
+#             NVIDIA's CUDA toolkit (nvcc ...; the driver stays RPM Fusion's),
 #             CachyOS kernel (the Fedora kernel stays in the boot menu as a fallback),
 #             kernel options, memory/disk/CPU/GPU tuning, "Performance" power profile,
 #             Steam, Lutris, Discord, Brave, GameMode, MangoHud, Claude Code
@@ -27,6 +28,8 @@
 #         bash setup.sh system     only drivers, kernel, tuning and apps
 #         bash setup.sh desktop    only theme, cursor and taskbars
 #         bash setup.sh taskbar    only the taskbars (run again after adding a monitor)
+#         bash setup.sh session    only choose what starts at login: X11 or Wayland
+#                                  (or straight away: bash setup.sh session x11 / wayland)
 #  Safe to run again: nothing gets added twice.
 # ==========================================================================================
 set -uo pipefail
@@ -34,6 +37,7 @@ set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 FILES=$HERE/files
 MODE=${1:-all}
+SESSION=${2:-}   # x11 or wayland; asked for when empty
 
 # Same markers as ~/optimize-performance.sh, so both scripts manage the same block.
 MARK_BEGIN="# >>> optimize-performance.sh >>>"
@@ -49,14 +53,18 @@ step() { STEP=$((STEP + 1)); echo; echo "== $STEP. $* =="; }
 if [[ $EUID -eq 0 ]]; then
   echo "Run this as your normal user, not with sudo (it asks for your password itself)."; exit 1
 fi
-case $MODE in all|system|desktop|taskbar) ;; *) sed -n '2,31p' "${BASH_SOURCE[0]}"; exit 1 ;; esac
+usage() { sed -n '2,34p' "${BASH_SOURCE[0]}"; exit 1; }
+case $MODE in all|system|desktop|taskbar|session) ;; *) usage ;; esac
+case $SESSION in ''|x11|wayland) ;; *) usage ;; esac
 . /etc/os-release
 [[ ${ID:-} == fedora ]] || die "This script is made for Fedora (this is: ${PRETTY_NAME:-unknown})."
 
 HAVE_NVIDIA=false
 lspci -nn 2>/dev/null | grep -qE '\[030[02]\]: NVIDIA' && HAVE_NVIDIA=true
 IN_CINNAMON=false
-[[ ${XDG_CURRENT_DESKTOP:-} == *Cinnamon* && -n ${DISPLAY:-} ]] && IN_CINNAMON=true
+[[ ${XDG_CURRENT_DESKTOP:-} == *Cinnamon* && -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] && IN_CINNAMON=true
+ON_WAYLAND=false
+[[ ${XDG_SESSION_TYPE:-} == wayland ]] && ON_WAYLAND=true
 CACHY=true
 
 SUDO_STARTED=false
@@ -85,6 +93,52 @@ wait_akmods() {
 # gsettings set, but skip (with a warning) keys this Cinnamon version does not have
 gset() {
   if gsettings writable "$1" "$2" &>/dev/null; then gsettings set "$@"; else warn "setting $1 $2 does not exist here"; fi
+}
+
+# NVIDIA's CUDA toolkit (nvcc, cuBLAS, ...). NVIDIA is often months late with a repository
+# for a new Fedora, so this uses the newest one, up to this Fedora's version, that has the
+# toolkit (and moves to a newer one once it does). The driver stays RPM Fusion's: NVIDIA's
+# own driver packages in that repository are excluded, so they can never replace it.
+CUDA_REPOS=https://developer.download.nvidia.com/compute/cuda/repos
+CUDA_EXCLUDE='nvidia-driver*,kmod-nvidia*,nvidia-kmod*,dkms-nvidia*,nvidia-settings*,nvidia-modprobe*,nvidia-persistenced*,nvidia-xconfig*,nvidia-libXNVCtrl*,libnvidia*,nvidia-driver-assistant*'
+cuda_setup() {
+  local fv v repo="" have id
+  fv=$(rpm -E %fedora)
+  for ((v = fv; v >= fv - 3; v--)); do
+    if curl -fsSL --max-time 30 "$CUDA_REPOS/fedora$v/x86_64/" 2>/dev/null | grep -q 'cuda-toolkit-[0-9]'; then
+      repo=fedora$v; break
+    fi
+  done
+  have=$(ls /etc/yum.repos.d/cuda-fedora*.repo 2>/dev/null | head -1)
+  if [[ -n $repo && $have != "/etc/yum.repos.d/cuda-$repo.repo" ]]; then
+    sudo rm -f /etc/yum.repos.d/cuda-fedora*.repo
+    sudo dnf config-manager addrepo --from-repofile="$CUDA_REPOS/$repo/x86_64/cuda-$repo.repo" &>/dev/null \
+      || { warn "could not add NVIDIA's CUDA repository: CUDA toolkit skipped"; return; }
+    have=/etc/yum.repos.d/cuda-$repo.repo
+  fi
+  if [[ ! -f $have ]]; then
+    warn "NVIDIA has no CUDA toolkit for Fedora $((fv - 3))-$fv (or no internet): CUDA toolkit skipped"; return
+  fi
+  local used=${have##*/cuda-}; used=${used%.repo}
+  [[ $used == "fedora$fv" ]] || ok "NVIDIA has none for Fedora $fv yet: using its $used repository"
+  id=$(sed -n 's/^\[\(.*\)\]$/\1/p' "$have" | head -1)
+  sudo dnf config-manager setopt "$id.excludepkgs=$CUDA_EXCLUDE" &>/dev/null \
+    || { warn "could not keep NVIDIA's driver packages out: CUDA toolkit skipped"; return; }
+  if ! sudo dnf -y install cuda-toolkit gcc-c++; then
+    warn "the CUDA toolkit failed to install"; return
+  fi
+  # nvcc and the other CUDA programs live in /usr/local/cuda/bin: put that on everyone's PATH
+  sudo tee /etc/profile.d/cuda.sh >/dev/null <<'EOF'
+# Managed by pc-setup/setup.sh: the CUDA toolkit's programs (nvcc, ...)
+if [ -d /usr/local/cuda/bin ]; then
+  case ":$PATH:" in *:/usr/local/cuda/bin:*) ;; *) PATH=/usr/local/cuda/bin:$PATH ;; esac
+fi
+EOF
+  if [[ -x /usr/local/cuda/bin/nvcc ]]; then
+    ok "CUDA toolkit $(/usr/local/cuda/bin/nvcc --version | sed -n 's/.*release \([0-9.]*\).*/\1/p') (nvcc is on the PATH after the next login)"
+  else
+    warn "CUDA toolkit installed, but /usr/local/cuda/bin/nvcc is missing"
+  fi
 }
 
 # ==========================================================================================
@@ -144,7 +198,8 @@ system_setup() {
   step "Apps and tools"
   local apps=(rpmfusion-free-appstream-data rpmfusion-nonfree-appstream-data
               steam lutris discord gamemode mangohud brave-origin
-              tuned tuned-ppd mint-y-theme mint-y-icons python3-gobject python3-cairo librsvg2 libXfixes)
+              tuned tuned-ppd mint-y-theme mint-y-icons python3-gobject python3-cairo librsvg2 libXfixes
+              libnotify wl-clipboard)
   sudo dnf -y install --skip-unavailable "${apps[@]}" || warn "some apps failed to install"
   local p
   for p in steam lutris discord gamemode mangohud brave-origin; do
@@ -163,6 +218,9 @@ system_setup() {
     sudo dnf -y install akmod-nvidia xorg-x11-drv-nvidia-cuda xorg-x11-drv-nvidia-libs.i686 \
       || die "the NVIDIA driver failed to install"
     ok "akmod-nvidia, CUDA, 32-bit libraries"
+
+    step "CUDA toolkit from NVIDIA (nvcc, libraries; several GB)"
+    cuda_setup
   fi
 
   if $CACHY; then
@@ -363,9 +421,10 @@ EOF
 # ==========================================================================================
 desktop_setup() {
   step "Desktop: theme, icons, sounds"
-  if ! rpm -q mint-y-theme mint-y-icons python3-gobject python3-cairo librsvg2 libXfixes libnotify &>/dev/null; then
+  local deps=(mint-y-theme mint-y-icons python3-gobject python3-cairo librsvg2 libXfixes libnotify wl-clipboard)
+  if ! rpm -q "${deps[@]}" &>/dev/null; then
     need_sudo
-    sudo dnf -y install mint-y-theme mint-y-icons python3-gobject python3-cairo librsvg2 libXfixes libnotify &>/dev/null
+    sudo dnf -y install "${deps[@]}" &>/dev/null
   fi
   gset org.cinnamon.theme name 'Mint-Y-Dark-Orange'
   gset org.cinnamon.desktop.interface gtk-theme 'Mint-Y-Dark-Orange'
@@ -457,6 +516,26 @@ EOF
     warn "files/cursor-shake is missing: shake-cursor skipped"
   fi
 
+  # Wayland: only Cinnamon itself can see and hide the pointer there, so the same feature is a
+  # Cinnamon extension. It reads the same settings file, and stays idle in X11 sessions, where
+  # the program above does the job.
+  local ext=cursor-shake@pc-setup exts
+  if [[ -f $FILES/$ext/extension.js ]]; then
+    install -Dm644 -t ~/.local/share/cinnamon/extensions/$ext "$FILES/$ext/extension.js" "$FILES/$ext/metadata.json"
+    [[ -f ~/.config/cursor-shake.conf ]] || cp "$FILES/cursor-shake.conf" ~/.config/cursor-shake.conf
+    exts=$(gsettings get org.cinnamon enabled-extensions)
+    if ! grep -q "'$ext'" <<< "$exts"; then
+      if [[ $exts == *"[]"* ]]; then exts="['$ext']"; else exts="${exts%]}, '$ext']"; fi
+      gsettings set org.cinnamon enabled-extensions "$exts"   # Cinnamon loads it right away
+    elif $IN_CINNAMON; then  # already on: load the new version now
+      dbus-send --session --print-reply --dest=org.Cinnamon /org/Cinnamon org.Cinnamon.ReloadXlet \
+        string:"$ext" string:'EXTENSION' &>/dev/null
+    fi
+    ok "shake-cursor for Wayland (Cinnamon extension $ext, same settings file)"
+  else
+    warn "files/$ext is missing: no shake-cursor on Wayland"
+  fi
+
   step "Screenshots: Print = select any area -> copied AND saved (like Windows 11)"
   if [[ -f $FILES/screen-snip ]]; then
     install -Dm755 "$FILES/screen-snip" ~/.local/bin/screen-snip
@@ -477,7 +556,7 @@ EOF
     gsettings set $kb.media-keys screenshot "[]"
     [[ $(gsettings get $kb.media-keys area-screenshot) == "@as []" ]] && gsettings reset $kb.media-keys area-screenshot
     gsettings set "$path" name 'Screenshot: select an area (copy + save)'
-    gsettings set "$path" command "$HOME/.local/bin/screen-snip"
+    gsettings set "$path" command "$HOME/.local/bin/screen-snip"   # works on X11 and Wayland
     gsettings set "$path" binding "['Print']"
     if ! grep -q "'$slot'" <<< "$list"; then
       if [[ $list == *"[]"* ]]; then list="['$slot']"; else list="${list%]}, '$slot']"; fi
@@ -503,12 +582,79 @@ Comment=Keeps GPU clocks up so the desktop never stutters (added by pc-setup/set
 Exec=nvidia-settings -a [gpu:0]/GPUPowerMizerMode=1
 X-GNOME-Autostart-enabled=true
 EOF
-    nvidia-settings -a '[gpu:0]/GPUPowerMizerMode=1' &>/dev/null
-    ok "NVIDIA PowerMizer: Prefer Maximum Performance"
+    # nvidia-settings needs an X11 session; on Wayland this autostart does nothing (the
+    # GPU minimum clock service still keeps the clocks up there).
+    if $ON_WAYLAND; then
+      ok "NVIDIA PowerMizer: applies at every X11 login (not available on Wayland)"
+    elif nvidia-settings -a '[gpu:0]/GPUPowerMizerMode=1' &>/dev/null; then
+      ok "NVIDIA PowerMizer: Prefer Maximum Performance"
+    else
+      warn "could not set NVIDIA PowerMizer (it is tried again at every login)"
+    fi
   fi
   if [[ -f /usr/share/applications/steam.desktop ]]; then
     [[ -f ~/.config/autostart/steam.desktop ]] || cp /usr/share/applications/steam.desktop ~/.config/autostart/
     ok "Steam"
+  fi
+}
+
+# ==========================================================================================
+# Login session: X11 (everything here works) or Wayland (newer; a few extras are X11-only).
+# The choice is stored in your account (AccountsService), which LightDM reads at login.
+ACCOUNT=/org/freedesktop/Accounts/User$(id -u)
+session_name() { [[ $1 == wayland ]] && echo cinnamon-wayland || echo cinnamon; }
+session_file() {
+  [[ $1 == wayland ]] && echo /usr/share/wayland-sessions/cinnamon-wayland.desktop \
+                      || echo /usr/share/xsessions/cinnamon.desktop
+}
+current_session() {  # x11 or wayland: what starts at the next login
+  local s
+  s=$(busctl get-property org.freedesktop.Accounts "$ACCOUNT" org.freedesktop.Accounts.User XSession 2>/dev/null)
+  [[ $s == 's "cinnamon-wayland"' ]] && echo wayland || echo x11
+}
+
+# Asks once, at the start, so a long run is never stuck waiting for an answer halfway.
+choose_session() {
+  [[ -n $SESSION ]] && return
+  local def ans; def=$(current_session)
+  if [[ ! -t 0 ]]; then SESSION=$def; return; fi   # not run from a terminal: keep what is set
+  echo
+  echo "Which desktop should start when you log in?"
+  echo "  1) X11      everything this script sets up works (recommended)"
+  echo "  2) Wayland  newer. Not working there yet: NVIDIA PowerMizer (the GPU minimum clock still works)"
+  echo "  You can switch later on the login screen, or with: bash $0 session"
+  while :; do
+    read -rp "Choose 1 or 2 [$([[ $def == wayland ]] && echo 2 || echo 1)]: " ans
+    case ${ans,,} in
+      '')        SESSION=$def; break ;;
+      1|x11)     SESSION=x11; break ;;
+      2|wayland) SESSION=wayland; break ;;
+    esac
+  done
+}
+
+session_setup() {
+  if [[ $SESSION == wayland ]]; then step "Login session: Wayland"; else step "Login session: X11"; fi
+  if [[ ! -f $(session_file "$SESSION") ]]; then
+    warn "$(session_file "$SESSION") is missing: login session left as $(current_session)"; return
+  fi
+  if [[ $SESSION == wayland && $(cat /sys/module/nvidia_drm/parameters/modeset 2>/dev/null) == N ]]; then
+    warn "NVIDIA kernel modesetting is off; Wayland needs it (add nvidia-drm.modeset=1 to the kernel options)"
+  fi
+  local name; name=$(session_name "$SESSION")
+  # LightDM reads XSession; Session is the newer name for the same thing (GDM, other tools)
+  if busctl call org.freedesktop.Accounts "$ACCOUNT" org.freedesktop.Accounts.User SetXSession s "$name" &>/dev/null; then
+    busctl call org.freedesktop.Accounts "$ACCOUNT" org.freedesktop.Accounts.User SetSession s "$name" &>/dev/null
+  else
+    printf '[Desktop]\nSession=%s\n' "$name" > ~/.dmrc   # no AccountsService: LightDM falls back to this
+  fi
+  ok "next login starts: $([[ $SESSION == wayland ]] && echo 'Cinnamon (Wayland)' || echo 'Cinnamon (X11)')"
+  local now=x11; $ON_WAYLAND && now=wayland
+  if $IN_CINNAMON && [[ $now != "$SESSION" ]]; then
+    ok "this desktop is still $now: log out and back in to switch"
+  fi
+  if [[ $SESSION == wayland ]]; then
+    ok "on Wayland: Print screenshot and shake-to-grow cursor work; NVIDIA PowerMizer does not"
   fi
 }
 
@@ -655,13 +801,17 @@ EOF
 
 case $MODE in
   all)
+    choose_session
     system_setup
     if $IN_CINNAMON; then desktop_setup; taskbar_setup
-    else warn "not inside a Cinnamon desktop: desktop and taskbars skipped (log in to Cinnamon, then: bash $0 desktop)"; fi ;;
+    else warn "not inside a Cinnamon desktop: desktop and taskbars skipped (log in to Cinnamon, then: bash $0 desktop)"; fi
+    session_setup ;;
   system)  system_setup ;;
+  session) choose_session; session_setup ;;
   desktop|taskbar)
     $IN_CINNAMON || die "run this from a terminal inside the Cinnamon desktop."
-    [[ $MODE == desktop ]] && desktop_setup
-    taskbar_setup ;;
+    if [[ $MODE == desktop ]]; then choose_session; desktop_setup; fi
+    taskbar_setup
+    [[ $MODE == desktop ]] && session_setup ;;
 esac
 finish

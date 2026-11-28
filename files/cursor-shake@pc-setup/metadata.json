@@ -1,0 +1,8 @@
+{
+    "uuid": "cursor-shake@pc-setup",
+    "name": "Shake Cursor",
+    "description": "Shake the mouse and the pointer grows so you can find it, like KDE Plasma (Wayland sessions; on X11 the cursor-shake program does this). Settings: ~/.config/cursor-shake.conf",
+    "cinnamon-version": ["6.8"],
+    "url": "https://github.com/Diginaat/Fedora-Cinnamon-Setup",
+    "version": "1.0"
+}

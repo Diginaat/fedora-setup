@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""screen-snip: screenshots like the Print key on Windows 11, for X11 desktops (Cinnamon).
+"""screen-snip: screenshots like the Print key on Windows 11, for Cinnamon (X11 and Wayland).
 
 Run it (Cinnamon runs it when you press Print): the screen freezes and darkens on every
 monitor. Drag over any area, on any monitor, and let go. That area is copied to the
@@ -7,22 +7,38 @@ clipboard AND saved as ~/Pictures/Screenshots/Screenshot YYYY-MM-DD HHMMSS.png, 
 notification shows it: click the notification to open the picture. Esc or right-click
 cancels.
 
-On X11 a copied image lives in the program that copied it. So after a capture this
-program waits in the background, without a window, until something else is copied.
+X11: one window covers all monitors. A copied image lives in the program that copied it,
+so after a capture this program waits in the background, without a window, until
+something else is copied.
 
-Needs python3-gobject, python3-cairo and gtk3; libnotify for the notification.
+Wayland: programs can't read the screen or place windows themselves, so Cinnamon takes
+the picture (without its screenshot flash, in parallel strips because one big PNG is slow),
+one full-screen window per monitor shows it (Cinnamon is told not to animate them or play
+window sounds for them), and Cinnamon itself holds the copied image
+(wl-copy is the fallback). This program exits about a minute after a capture, once the
+notification is no longer clickable.
+
+Needs python3-gobject, python3-cairo and gtk3; libnotify for the notification;
+wl-clipboard only as a fallback on Wayland.
 """
+import concurrent.futures
 import datetime
 import fcntl
+import json
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
+import time
 import warnings
 
 import gi
 
 gi.require_version('Gdk', '3.0')
+gi.require_version('GdkPixbuf', '2.0')
 gi.require_version('Gtk', '3.0')
-from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk  # noqa: E402
 import cairo  # noqa: E402
 
 try:
@@ -67,52 +83,251 @@ def take_lock():
     return f
 
 
-class Overlay(Gtk.Window):
-    """A frozen, darkened picture of all monitors to drag a selection on."""
+def is_wayland(display):
+    return display.__gtype__.name == 'GdkWaylandDisplay'
 
-    def __init__(self, shot, width, height, scale, on_done):
-        super().__init__(type=Gtk.WindowType.POPUP, title='screen-snip')
-        self.shot, self.scale, self.on_done = shot, scale, on_done
-        self.width, self.height = width, height
-        self.start = self.end = None
-        self.bright = self.dark = self.cursor = None
-        self.grab_tries = 0
-        self.done = False
+
+# --------------------------------------------------------------------------
+# Wayland: Cinnamon takes the picture and holds the clipboard
+# --------------------------------------------------------------------------
+
+def dbus_call(name, path, iface, method, args, reply):
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    return bus.call_sync(name, path, iface, method, args, GLib.VariantType(reply),
+                         Gio.DBusCallFlags.NONE, 10000, None).unpack()
+
+
+def cinnamon_eval(js):
+    """Run JavaScript inside Cinnamon; its result as JSON text, or None if that failed."""
+    try:
+        ok, result = dbus_call('org.Cinnamon', '/org/Cinnamon', 'org.Cinnamon', 'Eval',
+                               GLib.Variant('(s)', (js,)), '(bs)')
+    except GLib.Error:
+        return None
+    return result if ok else None
+
+
+# On Wayland the overlay can only be normal windows, and Cinnamon animates those as they
+# open, go full screen and close (they would zoom and fade in one by one) and plays a
+# sound for each. This makes Cinnamon skip the animations for windows titled "screen-snip"
+# (and nothing else), and skip window sounds while such a window is on screen. It is
+# added once and lasts until Cinnamon restarts.
+QUIET_JS = '''(() => {
+    const wm = Main.wm, sounds = Main.soundManager;
+    if (wm.__screenSnipQuiet !== 1) {
+        const isSnip = w => !!w && w.get_title() === "screen-snip";
+        const shouldAnimate = wm._shouldAnimate;
+        wm._shouldAnimate = function (actor, ...rest) {
+            if (actor && isSnip(actor.meta_window))
+                return false;
+            return shouldAnimate.call(this, actor, ...rest);
+        };
+        const windowSounds = ["map", "close", "minimize", "maximize", "unmaximize", "tile"];
+        const play = sounds.play;
+        sounds.play = function (name, ...rest) {
+            if (windowSounds.includes(name) && global.get_window_actors().some(a => isSnip(a.meta_window)))
+                return;
+            return play.call(this, name, ...rest);
+        };
+        wm.__screenSnipQuiet = 1;
+    }
+    return true;
+})()'''
+
+# Cinnamon's PNG encoding is what makes a screenshot slow (about 0.45 s for three
+# monitors), and it runs on worker threads. So every monitor is captured as several
+# horizontal strips at once (all from the same frame), which spreads the work over the CPU.
+STRIPS = min(24, max(4, int(1.5 * (os.cpu_count() or 4))))
+
+CAPTURE_JS = '''(() => {
+    const GLib = imports.gi.GLib, Cinnamon = imports.gi.Cinnamon;
+    const dir = %(dir)s, mons = Main.layoutManager.monitors;
+    const total = mons.reduce((sum, m) => sum + m.width * m.height, 0);
+    const strips = [];
+    for (const m of mons) {
+        const n = Math.max(1, Math.round(%(strips)d * m.width * m.height / total));
+        const step = Math.ceil(m.height / n);
+        for (let y = 0; y < m.height; y += step)
+            strips.push([m.x, m.y + y, m.width, Math.min(step, m.height - y)]);
+    }
+    let left = strips.length, ok = true;
+    strips.forEach((r, i) => {
+        new Cinnamon.Screenshot().screenshot_area(false, r[0], r[1], r[2], r[3], dir + "/" + i + ".png", false,
+            (obj, success) => {
+                ok = ok && success;
+                if (--left === 0)  // all written: say which strip is where (written atomically)
+                    GLib.file_set_contents(dir + "/strips.json", JSON.stringify({ok: ok, strips: strips}));
+            });
+    });
+    return strips.length;
+})()'''
+
+
+def load_strips(folder, strips):
+    """Decode the strips in parallel and put them together into one picture."""
+    paths = [os.path.join(folder, f'{i}.png') for i in range(len(strips))]
+    with concurrent.futures.ThreadPoolExecutor(os.cpu_count() or 4) as pool:
+        parts = list(pool.map(GdkPixbuf.Pixbuf.new_from_file, paths))
+    left, top = min(r[0] for r in strips), min(r[1] for r in strips)
+    width = max(r[0] + r[2] for r in strips) - left
+    height = max(r[1] + r[3] for r in strips) - top
+    alpha = any(p.get_has_alpha() for p in parts)
+    shot = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, alpha, 8, width, height)
+    shot.fill(0x000000ff)  # black between monitors of different sizes
+    for part, (x, y, _w, _h) in zip(parts, strips):
+        if alpha and not part.get_has_alpha():
+            part = part.add_alpha(False, 0, 0, 0)
+        part.copy_area(0, 0, part.get_width(), part.get_height(), shot, x - left, y - top)
+    return shot
+
+
+def capture_cinnamon():
+    """All monitors as one picture, taken by Cinnamon. Done directly rather than through
+    its screenshot service, because the service flashes the screen after every capture."""
+    folder = tempfile.mkdtemp(prefix='screen-snip-', dir=GLib.get_user_runtime_dir())
+    try:
+        if cinnamon_eval(CAPTURE_JS % {'dir': json.dumps(folder), 'strips': STRIPS}) is not None:
+            done, deadline = os.path.join(folder, 'strips.json'), time.monotonic() + 5
+            while not os.path.exists(done) and time.monotonic() < deadline:
+                time.sleep(0.002)
+            if os.path.exists(done):
+                with open(done, encoding='utf-8') as f:
+                    info = json.load(f)
+                if info['ok']:
+                    return load_strips(folder, info['strips'])
+        # Fallback: the screenshot service (it flashes, but works)
+        ok, used = dbus_call('org.cinnamon.Screenshot', '/org/cinnamon/Screenshot',
+                             'org.cinnamon.Screenshot', 'Screenshot',
+                             GLib.Variant('(bsb)', (False, os.path.join(folder, 'all.png'), False)), '(bs)')
+        return GdkPixbuf.Pixbuf.new_from_file(used) if ok and used else None
+    except (GLib.Error, OSError, ValueError, KeyError) as e:
+        print(f'screen-snip: Cinnamon could not take the screenshot: {e}', file=sys.stderr)
+        return None
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def copy_via_cinnamon(path):
+    """Cinnamon itself holds the image, so it stays pasteable after this program exits."""
+    return cinnamon_eval('(() => { const GLib = imports.gi.GLib, St = imports.gi.St;'
+                         f' const [ok, data] = GLib.file_get_contents({json.dumps(path)});'
+                         ' St.Clipboard.get_default().set_content(St.ClipboardType.CLIPBOARD, "image/png",'
+                         ' new GLib.Bytes(data)); return ok; })()') == 'true'
+
+
+def copy_via_wl_copy(path):
+    """wl-copy keeps serving the image from a background process of its own."""
+    if shutil.which('wl-copy') is None:
+        return False
+    try:
+        with open(path, 'rb') as f:
+            subprocess.run(['wl-copy', '--type', 'image/png'], stdin=f, timeout=5, check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
+# --------------------------------------------------------------------------
+# The frozen screen to drag a selection on
+# --------------------------------------------------------------------------
+
+class Pane(Gtk.Window):
+    """One window of the overlay. X11: a single popup over all monitors.
+    Wayland: a full-screen window on one monitor."""
+
+    def __init__(self, overlay, x, y, width, height, monitor):
+        self.popup = monitor is None
+        super().__init__(type=Gtk.WindowType.POPUP if self.popup else Gtk.WindowType.TOPLEVEL,
+                         title='screen-snip')
+        self.overlay = overlay
+        self.ox, self.oy, self.width, self.height = x, y, width, height  # in desktop coordinates
+        self.bright = self.dark = None
         self.set_app_paintable(True)
-        self.move(0, 0)
-        self.set_size_request(width, height)
+        if self.popup:
+            self.move(x, y)
+            self.set_size_request(width, height)
+            self.connect('map-event', lambda *_: overlay.grab())
+        else:
+            self.set_decorated(False)
+            self.set_skip_taskbar_hint(True)
+            self.set_keep_above(True)
+            self.set_default_size(width, height)
+            self.fullscreen_on_monitor(self.get_screen(), monitor)
         self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
                         | Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.KEY_PRESS_MASK)
         self.connect('realize', self.on_realize)
-        self.connect('map-event', lambda *_: self.grab())
         self.connect('draw', self.on_draw)
-        self.connect('button-press-event', self.on_press)
-        self.connect('motion-notify-event', self.on_motion)
-        self.connect('button-release-event', self.on_release)
-        self.connect('key-press-event', self.on_key)
+        self.connect('button-press-event', overlay.on_press)
+        self.connect('motion-notify-event', overlay.on_motion)
+        self.connect('button-release-event', overlay.on_release)
+        self.connect('key-press-event', overlay.on_key)
 
     def on_realize(self, _widget):
         win = self.get_window()
         win.set_background_pattern(None)  # no blank flash before the first draw
-        self.cursor = Gdk.Cursor.new_from_name(self.get_display(), 'crosshair')
-        win.set_cursor(self.cursor)
-        # Both versions of the frozen screen live in the X server, so redrawing is fast
-        image = Gdk.cairo_surface_create_from_pixbuf(self.shot, self.scale, win)
+        win.set_cursor(self.overlay.cursor)
+        # This pane's part of the frozen screen, normal and darkened, ready to paint
+        shot, k = self.overlay.shot, self.overlay.k
+        px, py = round(self.ox * k), round(self.oy * k)
+        pw = max(1, min(round(self.width * k), shot.get_width() - px))
+        ph = max(1, min(round(self.height * k), shot.get_height() - py))
+        image = Gdk.cairo_surface_create_from_pixbuf(shot.new_subpixbuf(px, py, pw, ph), 1, win)
         self.bright = win.create_similar_surface(cairo.CONTENT_COLOR, self.width, self.height)
         self.dark = win.create_similar_surface(cairo.CONTENT_COLOR, self.width, self.height)
         for surface, dim in ((self.bright, 0), (self.dark, DIM)):
             cr = cairo.Context(surface)
+            cr.scale(self.width / pw, self.height / ph)
             cr.set_source_surface(image, 0, 0)
             cr.paint()
             if dim:
                 cr.set_source_rgba(0, 0, 0, dim)
                 cr.paint()
 
+    def on_draw(self, _widget, cr):
+        if self.dark is None:
+            return True
+        cr.set_source_surface(self.dark, 0, 0)
+        cr.paint()
+        sel = self.overlay.selection()
+        if sel and sel[2] and sel[3]:
+            x, y, w, h = sel
+            x, y = x - self.ox, y - self.oy
+            cr.rectangle(x, y, w, h)
+            cr.set_source_surface(self.bright, 0, 0)
+            cr.fill()
+            cr.rectangle(x + 0.5, y + 0.5, max(w - 1, 0), max(h - 1, 0))
+            cr.set_source_rgba(1, 1, 1, 0.85)
+            cr.set_line_width(1)
+            cr.stroke()
+        return True
+
+
+class Overlay:
+    """A frozen, darkened picture of all monitors to drag a selection on. Selections are in
+    desktop coordinates: (0, 0) is the top-left corner of the screenshot, and one unit is
+    one logical pixel (the screenshot has `k` real pixels per unit)."""
+
+    def __init__(self, display, shot, width, height, areas, on_done):
+        self.shot, self.width, self.height, self.on_done = shot, width, height, on_done
+        self.k = shot.get_width() / width
+        self.start = self.end = None
+        self.grab_tries = 0
+        self.done = False
+        self.cursor = Gdk.Cursor.new_from_name(display, 'crosshair')
+        self.panes = [Pane(self, *area) for area in areas]
+
+    def show(self):
+        for pane in self.panes:
+            pane.show_all()
+
     def grab(self):
-        if self.done:
+        """X11 only: take the pointer and keyboard so nothing else reacts while selecting."""
+        pane = self.panes[0]
+        if self.done or not pane.popup:
             return False
-        seat = self.get_display().get_default_seat()
-        status = seat.grab(self.get_window(), Gdk.SeatCapabilities.ALL, True, self.cursor, None, None)
+        seat = pane.get_display().get_default_seat()
+        status = seat.grab(pane.get_window(), Gdk.SeatCapabilities.ALL, True, self.cursor, None, None)
         if status != Gdk.GrabStatus.SUCCESS and self.grab_tries < 60:
             # Cinnamon still holds the keyboard while the Print key is down: try again shortly
             self.grab_tries += 1
@@ -125,64 +340,59 @@ class Overlay(Gtk.Window):
         (x0, y0), (x1, y1) = self.start, self.end
         return min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0)
 
-    def point(self, event):
-        return (min(max(int(event.x), 0), self.width), min(max(int(event.y), 0), self.height))
+    def point(self, pane, event):
+        # While a button is held, the pane it was pressed on gets all motion, even over
+        # other monitors (outside the pane), so a drag can cross monitors on Wayland too.
+        x, y = int(event.x) + pane.ox, int(event.y) + pane.oy
+        return min(max(x, 0), self.width), min(max(y, 0), self.height)
 
     def redraw(self, a, b):
         boxes = [r for r in (a, b) if r]
-        if boxes:
-            x0 = min(r[0] for r in boxes) - 2
-            y0 = min(r[1] for r in boxes) - 2
-            x1 = max(r[0] + r[2] for r in boxes) + 2
-            y1 = max(r[1] + r[3] for r in boxes) + 2
-            self.queue_draw_area(x0, y0, x1 - x0, y1 - y0)
+        if not boxes:
+            return
+        x0 = min(r[0] for r in boxes) - 2
+        y0 = min(r[1] for r in boxes) - 2
+        x1 = max(r[0] + r[2] for r in boxes) + 2
+        y1 = max(r[1] + r[3] for r in boxes) + 2
+        for pane in self.panes:
+            if x1 > pane.ox and y1 > pane.oy and x0 < pane.ox + pane.width and y0 < pane.oy + pane.height:
+                pane.queue_draw_area(x0 - pane.ox, y0 - pane.oy, x1 - x0, y1 - y0)
 
-    def on_draw(self, _widget, cr):
-        cr.set_source_surface(self.dark, 0, 0)
-        cr.paint()
-        sel = self.selection()
-        if sel and sel[2] and sel[3]:
-            x, y, w, h = sel
-            cr.rectangle(x, y, w, h)
-            cr.set_source_surface(self.bright, 0, 0)
-            cr.fill()
-            cr.rectangle(x + 0.5, y + 0.5, max(w - 1, 0), max(h - 1, 0))
-            cr.set_source_rgba(1, 1, 1, 0.85)
-            cr.set_line_width(1)
-            cr.stroke()
-        return True
-
-    def on_press(self, _widget, event):
+    def on_press(self, pane, event):
         if event.button == 1:
-            self.start = self.end = self.point(event)
+            self.start = self.end = self.point(pane, event)
         elif event.button == 3:
             self.finish(None)
         return True
 
-    def on_motion(self, _widget, event):
+    def on_motion(self, pane, event):
         if self.start is not None:
             old = self.selection()
-            self.end = self.point(event)
+            self.end = self.point(pane, event)
             self.redraw(old, self.selection())
         return True
 
-    def on_release(self, _widget, event):
+    def on_release(self, pane, event):
         if event.button != 1 or self.start is None:
             return True
-        self.end = self.point(event)
+        self.end = self.point(pane, event)
         x, y, w, h = self.selection()
         if w >= MIN_SIZE and h >= MIN_SIZE:
-            s = self.scale
-            w = min(w * s, self.shot.get_width() - x * s)
-            h = min(h * s, self.shot.get_height() - y * s)
-            self.finish(self.shot.new_subpixbuf(x * s, y * s, w, h).copy())
+            self.finish(self.crop(x, y, w, h))
         else:  # only a click: keep waiting for a drag, like Windows
             old = self.selection()
             self.start = self.end = None
             self.redraw(old, None)
         return True
 
-    def on_key(self, _widget, event):
+    def crop(self, x, y, w, h):
+        k, shot = self.k, self.shot
+        px, py = round(x * k), round(y * k)
+        pw = min(round(w * k), shot.get_width() - px)
+        ph = min(round(h * k), shot.get_height() - py)
+        return shot.new_subpixbuf(px, py, pw, ph).copy()
+
+    def on_key(self, _pane, event):
         if event.keyval == Gdk.KEY_Escape:
             self.finish(None)
         return True
@@ -191,30 +401,39 @@ class Overlay(Gtk.Window):
         if self.done:
             return
         self.done = True
-        self.get_display().get_default_seat().ungrab()
-        self.destroy()
+        if self.panes[0].popup:
+            self.panes[0].get_display().get_default_seat().ungrab()
+        for pane in self.panes:
+            pane.destroy()
         self.on_done(pixbuf)
 
 
+# --------------------------------------------------------------------------
+# After the capture
+# --------------------------------------------------------------------------
+
 class Keeper:
-    """Holds the copied picture on the clipboard and shows the notification. Quits once
-    something else has been copied and the notification has had KEEP_ALIVE seconds."""
+    """Shows the notification, and on X11 holds the copied picture on the clipboard.
+    Quits once something else has been copied (Wayland: right away, Cinnamon holds it)
+    and the notification has had KEEP_ALIVE seconds."""
 
-    def __init__(self, pixbuf, path):
+    def __init__(self, path, hold=None, copied=True):
         self.path = path
-        self.lost = self.time_up = False
-        self.clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-        self.clipboard.set_image(pixbuf)
-        self.clipboard.connect('owner-change', self.on_owner_change)
+        self.lost = hold is None
+        self.time_up = False
+        if hold is not None:
+            self.clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            self.clipboard.set_image(hold)
+            self.clipboard.connect('owner-change', self.on_owner_change)
         GLib.timeout_add_seconds(KEEP_ALIVE, self.on_time_up)
-        self.note = self.notify()
+        self.note = self.notify(copied)
 
-    def notify(self):
+    def notify(self, copied):
         if Notify is None or not Notify.init('screen-snip'):
             return None
         folder = self.path.removeprefix(os.path.expanduser('~') + os.sep)
-        note = Notify.Notification.new('Screenshot copied to clipboard',
-                                       f'Saved in {os.path.dirname(folder)}. Click to open it.',
+        title = 'Screenshot copied to clipboard' if copied else 'Screenshot saved (could not copy it)'
+        note = Notify.Notification.new(title, f'Saved in {os.path.dirname(folder)}. Click to open it.',
                                        self.path)
         note.add_action('default', 'Open', self.open_picture)
         try:
@@ -246,13 +465,33 @@ class Keeper:
             Gtk.main_quit()
 
 
+def wayland_layout(display):
+    """(width, height, panes) of all monitors in desktop coordinates; panes are
+    (x, y, width, height, monitor number) with (0, 0) at the screenshot's top-left."""
+    geos = [display.get_monitor(i).get_geometry() for i in range(display.get_n_monitors())]
+    left, top = min(g.x for g in geos), min(g.y for g in geos)
+    width = max(g.x + g.width for g in geos) - left
+    height = max(g.y + g.height for g in geos) - top
+    return width, height, [(g.x - left, g.y - top, g.width, g.height, i) for i, g in enumerate(geos)]
+
+
 def main():
+    display = Gdk.Display.get_default()
+    if display is None:
+        sys.exit('screen-snip: no display')
     lock = take_lock()
     if lock is None:
         return
-    root = Gdk.get_default_root_window()
-    width, height, scale = root.get_width(), root.get_height(), root.get_scale_factor()
-    shot = Gdk.pixbuf_get_from_window(root, 0, 0, width, height)  # all monitors, before the overlay
+    wayland = is_wayland(display)
+    if wayland:
+        cinnamon_eval(QUIET_JS)
+        shot = capture_cinnamon()  # all monitors, before the overlay
+        width, height, panes = wayland_layout(display)
+    else:
+        root = Gdk.get_default_root_window()
+        width, height = root.get_width(), root.get_height()
+        shot = Gdk.pixbuf_get_from_window(root, 0, 0, width, height)  # all monitors, before the overlay
+        panes = [(0, 0, width, height, None)]
     if shot is None:
         sys.exit('screen-snip: could not read the screen')
     keeper = []
@@ -262,9 +501,13 @@ def main():
         if pixbuf is None:
             Gtk.main_quit()
             return
-        keeper.append(Keeper(pixbuf, save(pixbuf)))
+        path = save(pixbuf)
+        if wayland:
+            keeper.append(Keeper(path, copied=copy_via_cinnamon(path) or copy_via_wl_copy(path)))
+        else:
+            keeper.append(Keeper(path, hold=pixbuf))
 
-    Overlay(shot, width, height, scale, on_done).show_all()
+    Overlay(display, shot, width, height, panes, on_done).show()
     Gtk.main()
 
 

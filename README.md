@@ -8,6 +8,11 @@ with an **AMD Ryzen CPU** and an **NVIDIA GPU**. It works with any number of mon
 **System**
 - Fedora updates, RPM Fusion (free + nonfree)
 - NVIDIA driver (akmod) with CUDA and the 32-bit libraries Steam needs, built for every kernel
+- NVIDIA's CUDA toolkit (`nvcc`, cuBLAS and the rest; several GB) from NVIDIA's own repository.
+  When NVIDIA has no repository for this Fedora yet, the newest earlier one is used, and the
+  script moves to the right one once it exists. NVIDIA's driver packages from that repository
+  are blocked, so the driver always stays RPM Fusion's. `nvcc` is on the PATH after the next
+  login (`/etc/profile.d/cuda.sh`).
 - [CachyOS kernel](https://copr.fedorainfracloud.org/coprs/bieszczaders/kernel-cachyos/) as the default boot entry.
   The Fedora kernel stays in the boot menu as a fallback. A small hook keeps CachyOS as the
   default after Fedora kernel updates.
@@ -32,13 +37,24 @@ with an **AMD Ryzen CPU** and an **NVIDIA GPU**. It works with any number of mon
 - `cursor-shake`: shake the mouse and the pointer grows so you can find it, like KDE Plasma.
   The more you keep moving, the bigger it gets (up to 8×). It shrinks back when you hold the
   mouse still or click. It stays sharp at any size (shadow included) because it draws from the
-  same vector drawings. Settings are in `~/.config/cursor-shake.conf`.
+  same vector drawings. It never grows in games: not while a mouse button is held, not when the
+  game hides the cursor, and on Wayland also not in fullscreen or borderless-fullscreen windows,
+  Steam games, or while anything runs with GameMode. Settings are in `~/.config/cursor-shake.conf`.
+  On X11 this is the `files/cursor-shake` program. On Wayland only Cinnamon itself can see and
+  hide the pointer, so there it is the Cinnamon extension `files/cursor-shake@pc-setup`, which
+  reads the same settings (each one stays idle in the other session). Wayland apps give Cinnamon
+  a cursor picture rather than its name, so the extension recognises the picture by comparing
+  it with the cursor theme's own images.
 - **Screenshots like Windows 11:** press Print and every monitor freezes and darkens. Drag over
   any area, on any monitor, and let go. The screenshot is copied to the clipboard and saved as
   `~/Pictures/Screenshots/Screenshot YYYY-MM-DD HHMMSS.png`. A notification shows it, and
   clicking it opens the picture. Esc or right-click cancels. This is `files/screen-snip`, a small
-  script. After a capture it keeps running in the background, without a window, until something
-  else is copied, because on X11 a copied image lives in the program that copied it.
+  script, and it works on X11 and Wayland. On X11 it keeps running in the background after a
+  capture, without a window, until something else is copied, because there a copied image lives
+  in the program that copied it. On Wayland, Cinnamon takes the screenshot (without its flash)
+  and holds the copied image itself (`wl-copy` is the fallback). Cinnamon's window animations
+  and window sounds are switched off for the selection overlay only, so it appears (in about
+  0.2 s) and disappears instantly and silently.
   Shift+Print stays Cinnamon's own "save an area" shortcut.
 - Num Lock on, event sounds off, power button shuts down
 - Fullscreen games bypass the compositor
@@ -69,8 +85,20 @@ You can also run one part at a time:
 | `bash setup.sh system` | updates, drivers, kernel, tuning and apps |
 | `bash setup.sh desktop` | theme, cursor and taskbars |
 | `bash setup.sh taskbar` | only the taskbars (run again after adding a monitor) |
+| `bash setup.sh session` | only choose what starts at login: X11 or Wayland (`session x11` / `session wayland` skips the question) |
 
 It is safe to run again: nothing gets added twice.
+
+## X11 or Wayland
+
+`bash setup.sh` and `bash setup.sh desktop` ask at the start which session to log in to.
+When the script isn't run from a terminal, it keeps the one already set. You can also switch
+any time on the login screen.
+
+- **X11** (recommended): everything above works.
+- **Wayland**: newer. The NVIDIA driver supports it, and the Print-key screenshot and the
+  shake-to-grow cursor work there. Not working there yet: PowerMizer "Prefer Maximum
+  Performance" (the GPU minimum clock still works).
 
 ## BIOS settings worth changing
 
