@@ -7,7 +7,10 @@
 #    app  ID  GROUP  DEFAULT  "Name"  "What it is"  HOW  WHAT...
 #
 #    ID       short name, no spaces (also used as: bash setup.sh apps ID ID ...)
-#    GROUP    the group it is listed under, e.g. Games, Internet, Media, Creative, Development
+#    GROUP    the group it is listed under; it also puts the app in that part of the start menu:
+#               Games -> Games          Internet -> Internet        Media -> Multimedia
+#               Creative -> Graphics    Development -> Development  Office -> Office
+#               Tools -> Accessories    System -> Administration    (other groups: left as the app says)
 #    DEFAULT  on = ticked when the list opens, off = not ticked
 #    HOW and WHAT:
 #      dnf      PACKAGE...              packages from Fedora or RPM Fusion
@@ -18,7 +21,8 @@
 #                                       PACKAGE is the package name inside the .rpm
 #      run      FUNCTION [ARGS]         your own install function (see the examples below);
 #                                       if FUNCTION_installed exists, it tells the list whether the
-#                                       app is installed already
+#                                       app is installed already, and FUNCTION_desktop which menu
+#                                       entries (.desktop files) it has, so it goes in the right menu
 #
 #  Ticking an app that is installed already updates it where that makes sense.
 #  Unticking an app never removes it.
@@ -36,6 +40,8 @@ catalog() {
   app blender    Creative     on   "Blender"                   "3D modelling and animation (newest LTS)"      run      install_blender
   app artcraft   Creative     on   "ArtCraft Launcher"         "Installs, updates and opens the ArtCraft apps" github  storytold/craft-launcher artcraft-launcher
   app sculptforge Creative    on   "SculptForge"               "3D sculpting for VFX, animation and games"    github   islandmed/SculptForge sculptforge
+  app krita      Creative     on   "Krita"                     "Digital painting and drawing"                 dnf      krita
+  app tahoma2d   Creative     on   "Tahoma2D"                  "2D animation and stop motion (newest)"        run      install_tahoma2d
   app vscode     Development  on   "Visual Studio Code"        "Code editor from Microsoft"                   run      install_vscode
   app git        Development  on   "Git + GitHub sign-in"      "Git, the GitHub CLI, and signing in to GitHub" run     install_git
   app go         Development  on   "Go"                        "The Go programming language (newest)"         run      install_go
@@ -100,10 +106,95 @@ apps_setup() {  # installs CHOSEN_APPS
     step "App $n of ${#CHOSEN_APPS[@]}: ${APP_NAME[$id]}"
     if app_install "$id" && app_installed "$id"; then
       [[ ${APP_HOW[$id]} == run ]] || ok "${APP_NAME[$id]}"
+      app_place_in_menu "$id"
     elif [[ ${APP_HOW[$id]} != run ]]; then
       warn "${APP_NAME[$id]} did not install"
     fi
   done
+}
+
+# --- Start menu: every app under the menu section of its GROUP, and only there ------------
+# Apps pick their own menu categories, and not always well (the ArtCraft Launcher says
+# "Utility", so it lands in Accessories; Steam says Internet AND Games). A small file per app in
+# ~/.config/menus/pc-setup/ moves its entry without touching the app's own files, so it keeps
+# working when the app updates. Your menu (~/.config/menus/cinnamon-applications.menu) reads
+# that folder AFTER the normal menu; Cinnamon's own override folder is read before it, too
+# early to take an entry out of a section.
+declare -A MENU_SECTION=([Games]=Games [Internet]=Internet [Media]=Multimedia [Creative]=Graphics
+                         [Development]=Development [Office]=Office [Tools]=Accessories [System]=Administration)
+declare -A SECTION_CATEGORY=([Games]=Game [Internet]=Network [Multimedia]=AudioVideo [Graphics]=Graphics
+                             [Development]=Development [Office]=Office [Accessories]=Utility [Administration]=System)
+MENU_SECTIONS=(Accessories "Universal Access" Development Education Games Graphics Internet Multimedia
+               Office Science System Other Preferences Administration)
+MAIN_CATEGORIES=(Utility Development Education Game Graphics Network AudioVideo Office Science System Settings)
+MENU_DIR=~/.config/menus/pc-setup
+USER_MENU=~/.config/menus/cinnamon-applications.menu
+
+ensure_user_menu() {
+  if [[ ! -f $USER_MENU ]]; then
+    mkdir -p "${USER_MENU%/*}"
+    cat >"$USER_MENU" <<'EOF'
+<!DOCTYPE Menu PUBLIC "-//freedesktop//DTD Menu 1.0//EN"
+ "http://www.freedesktop.org/standards/menu-spec/1.0/menu.dtd">
+<!-- The normal Cinnamon menu, then the changes in ~/.config/menus/pc-setup (made by pc-setup/apps.sh) -->
+<Menu>
+  <Name>Applications</Name>
+  <MergeFile type="parent">/etc/xdg/menus/cinnamon-applications.menu</MergeFile>
+  <MergeDir>pc-setup</MergeDir>
+</Menu>
+EOF
+  elif ! grep -q '<MergeDir>pc-setup</MergeDir>' "$USER_MENU"; then
+    # You edited the menu already (Cinnamon's menu editor): add the folder as the last thing it reads
+    local tmp; tmp=$(mktemp)
+    tac "$USER_MENU" | awk '!done && /<\/Menu>/ {print; print "  <MergeDir>pc-setup</MergeDir>"; done=1; next} {print}' \
+      | tac >"$tmp" && cat "$tmp" >"$USER_MENU"
+    rm -f "$tmp"
+  fi
+  mkdir -p "$MENU_DIR"
+}
+
+app_desktop_files() {  # ID -> the app's .desktop files
+  local id=$1 what; read -ra what <<<"${APP_WHAT[$id]}"
+  case ${APP_HOW[$id]} in
+    dnf)     rpm -ql "${what[@]}" ;;
+    repo)    rpm -ql "${what[@]:1}" ;;
+    github)  rpm -ql "${what[1]}" ;;
+    flatpak) ls -d /var/lib/flatpak/exports/share/applications/"${what[0]}"*.desktop ;;
+    run)     declare -F "${what[0]}_desktop" >/dev/null && "${what[0]}_desktop" ;;
+  esac 2>/dev/null | grep -E '/applications/[^/]+\.desktop$'
+}
+
+app_place_in_menu() {  # ID
+  local id=$1 section want f name cats c s other out moved=()
+  section=${MENU_SECTION[${APP_GROUP[$id]}]:-}
+  [[ -n $section ]] || return 0
+  want=${SECTION_CATEGORY[$section]}
+  ensure_user_menu
+  while read -r f; do
+    [[ -f $f ]] || continue
+    grep -qE '^(NoDisplay|Hidden)=true' "$f" && continue      # not shown in the menu anyway
+    name=${f##*/}
+    out=$MENU_DIR/${name%.desktop}.menu
+    cats=";$(sed -n 's/^Categories=//p' "$f" | head -1);"
+    other=false
+    for c in "${MAIN_CATEGORIES[@]}"; do [[ $c != "$want" && $cats == *";$c;"* ]] && other=true; done
+    if ! $other && [[ $cats == *";$want;"* ]]; then rm -f "$out"; continue; fi   # already right
+    {
+      echo '<!DOCTYPE Menu PUBLIC "-//freedesktop//DTD Menu 1.0//EN"'
+      echo ' "http://www.freedesktop.org/standards/menu-spec/1.0/menu.dtd">'
+      echo "<!-- Managed by pc-setup/apps.sh: show $name under $section, and only there -->"
+      echo '<Menu>'
+      echo '  <Name>Applications</Name>'
+      for s in "${MENU_SECTIONS[@]}"; do
+        if [[ $s == "$section" ]]; then echo "  <Menu><Name>$s</Name><Include><Filename>$name</Filename></Include></Menu>"
+        else echo "  <Menu><Name>$s</Name><Exclude><Filename>$name</Filename></Exclude></Menu>"; fi
+      done
+      echo '</Menu>'
+    } >"$out"
+    moved+=("$name")
+  done < <(app_desktop_files "$id")
+  (( ${#moved[@]} )) && ok "start menu: ${APP_NAME[$id]} moved to $section"
+  return 0
 }
 
 ensure_flathub() {
@@ -150,6 +241,7 @@ for a in r.get("assets", []):
 BLENDER_DL=https://download.blender.org/release
 BLENDER_NOTES=https://developer.blender.org/docs/release_notes/
 install_blender_installed() { [[ -x /opt/blender/blender ]]; }
+install_blender_desktop() { echo /usr/share/applications/blender.desktop; }
 install_blender() {
   local lts file ver have sum tmp
   lts=$(curl -fsSL --max-time 30 "$BLENDER_NOTES" 2>/dev/null | grep -oE '\b[0-9]+\.[0-9]+ LTS' | sort -uV | tail -1)
@@ -195,9 +287,78 @@ install_blender() {
   ok "Blender is in the menu, and 'blender' works in a terminal"
 }
 
+# --- Tahoma2D: 2D animation; the newest GitHub release, for your user in ~/.local/share/Tahoma2D
+# The project has no .rpm or Flatpak. Its Linux download is a folder with an AppImage and
+# "tahomastuff", where Tahoma2D keeps your settings and projects, so it has to be writable (hence
+# your home folder). Updates replace the program parts and keep tahomastuff: only new files are
+# added to it, nothing of yours is overwritten.
+T2D_REPO=tahoma2d/tahoma2d
+T2D_ASSET=Tahoma2D-linux-gcc.tar.gz     # the release also has a clang build: Tahoma2D-linux-clang.tar.gz
+T2D_DIR=~/.local/share/Tahoma2D
+T2D_DESKTOP=~/.local/share/applications/org.tahoma2d.Tahoma2D.desktop
+install_tahoma2d_installed() { [[ -x $T2D_DIR/Tahoma2D.AppImage ]]; }
+install_tahoma2d_desktop() { echo "$T2D_DESKTOP"; }
+install_tahoma2d() {
+  local tag url sum have tmp item size
+  read -r tag url sum < <(curl -fsSL --max-time 30 "https://api.github.com/repos/$T2D_REPO/releases/latest" 2>/dev/null \
+    | python3 -c '
+import json, sys
+r = json.load(sys.stdin)
+a = next(a for a in r["assets"] if a["name"] == sys.argv[1])
+print(r["tag_name"], a["browser_download_url"], (a.get("digest") or "-").removeprefix("sha256:"))
+' "$T2D_ASSET" 2>/dev/null)
+  if [[ -z $url ]]; then warn "could not find the newest Tahoma2D (no internet?): Tahoma2D skipped"; return 1; fi
+  if [[ $sum == - ]]; then warn "GitHub has no checksum for $T2D_ASSET: Tahoma2D skipped"; return 1; fi
+  sudo dnf -y install fuse-libs &>/dev/null     # AppImages need FUSE 2
+  have=$(cat "$T2D_DIR/.version" 2>/dev/null)
+  if [[ $have == "$tag" ]] && install_tahoma2d_installed; then
+    ok "Tahoma2D ${tag#v} (already the newest)"
+  else
+    echo "  ...   downloading Tahoma2D ${tag#v} (about 500 MB)"
+    tmp=$(mktemp -d)
+    if ! curl -fL --retry 3 --progress-bar -o "$tmp/t.tar.gz" "$url" || ! echo "$sum  $tmp/t.tar.gz" | sha256sum -c --status; then
+      rm -rf "$tmp"; warn "the Tahoma2D download failed or did not match its checksum: Tahoma2D skipped"; return 1
+    fi
+    if ! tar -xzf "$tmp/t.tar.gz" -C "$tmp" || [[ ! -f $tmp/Tahoma2D/Tahoma2D.AppImage ]]; then
+      rm -rf "$tmp"; warn "could not unpack Tahoma2D: Tahoma2D skipped"; return 1
+    fi
+    mkdir -p "$T2D_DIR"
+    for item in "$tmp"/Tahoma2D/*; do
+      if [[ ${item##*/} == tahomastuff ]]; then
+        cp -r --update=none "$item" "$T2D_DIR/" 2>/dev/null   # add new files, keep yours
+      else
+        rm -rf "${T2D_DIR:?}/${item##*/}"; mv "$item" "$T2D_DIR/"
+      fi
+    done
+    chmod +x "$T2D_DIR/Tahoma2D.AppImage"
+    echo "$tag" >"$T2D_DIR/.version"
+    rm -rf "$tmp"
+    ok "Tahoma2D ${tag#v} in $T2D_DIR$([[ -n $have ]] && echo " (was ${have#v})")"
+  fi
+  # Menu entry and icon (the project's own, from the same release)
+  for size in 128 256; do
+    curl -fsSL --max-time 30 --create-dirs -o ~/.local/share/icons/hicolor/${size}x${size}/apps/org.tahoma2d.Tahoma2D.png \
+      "https://raw.githubusercontent.com/$T2D_REPO/$tag/toonz/sources/xdg-data/tahoma2d_logo_$size.png" 2>/dev/null
+  done
+  mkdir -p "${T2D_DESKTOP%/*}"
+  cat >"$T2D_DESKTOP" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Tahoma2D
+Comment=2D digital animation and stop motion (webcam/DSLR)
+Icon=org.tahoma2d.Tahoma2D
+Exec="$T2D_DIR/Tahoma2D.AppImage"
+Categories=Graphics;
+Terminal=false
+EOF
+  update-desktop-database -q "${T2D_DESKTOP%/*}" &>/dev/null
+  ok "Tahoma2D is in the menu (Graphics)"
+}
+
 # --- Visual Studio Code: Microsoft's repository, with signature checks on ------------------
 # (Microsoft's ready-made config.repo turns the checks off, so this writes its own.)
 install_vscode_installed() { rpm -q code &>/dev/null; }
+install_vscode_desktop() { rpm -ql code; }
 install_vscode() {
   sudo rpm --import https://packages.microsoft.com/keys/microsoft.asc \
     || { warn "could not get Microsoft's signing key: VS Code skipped"; return 1; }

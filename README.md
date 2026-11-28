@@ -37,6 +37,8 @@ with an **AMD Ryzen CPU** and an **NVIDIA GPU**. It works with any number of mon
 | Creative | Blender, newest LTS | blender.org, in `/opt/blender` (checksum-verified) |
 | Creative | ArtCraft Launcher, newest | [storytold/craft-launcher](https://github.com/storytold/craft-launcher) releases |
 | Creative | SculptForge, newest | [islandmed/SculptForge](https://github.com/islandmed/SculptForge) releases |
+| Creative | Krita | Fedora |
+| Creative | Tahoma2D, newest | [tahoma2d/tahoma2d](https://github.com/tahoma2d/tahoma2d) releases (checksum-verified), for your user in `~/.local/share/Tahoma2D`; updates keep your projects and settings |
 | Development | Visual Studio Code | Microsoft's repository (signature-checked) |
 | Development | Git + GitHub CLI, then sign in to GitHub in the browser; git uses that sign-in | Fedora |
 | Development | Go, newest | go.dev, in `/usr/local/go` (checksum-verified) |
@@ -46,7 +48,13 @@ with an **AMD Ryzen CPU** and an **NVIDIA GPU**. It works with any number of mon
 The .NET versions come from Microsoft's own list, so they move along by themselves. Versions
 Microsoft no longer supports (.NET 9 and 8 since 10 November 2026) are listed but not ticked.
 Ticking an app that is installed already updates it where that makes sense (Blender, Go, .NET,
-the GitHub apps); unticking an app never removes it.
+Tahoma2D, the GitHub apps); unticking an app never removes it.
+
+Every app goes in the start-menu section of its group, and only there: Creative → Graphics,
+Media → Multimedia (Sound & Video), Development → Programming, Games → Games, Internet →
+Internet. Apps don't always pick their own section well (the ArtCraft Launcher puts itself in
+Accessories, Steam in both Games and Internet). The fix is a small file per app in
+`~/.config/menus/pc-setup/`; the apps' own files are not changed, so it keeps working after updates.
 
 **Desktop**
 - Mint-Y-Dark-Orange theme, Mint-Y-Yaru icons, dark mode
@@ -139,7 +147,9 @@ app myapp      Creative     on   "My App"              "Something from GitHub"  
 | `github` | `owner/repo` and the package name inside the `.rpm` | the newest x86_64 `.rpm` of that project's GitHub releases, checked against the SHA-256 GitHub keeps for it |
 | `run` | a function name (and arguments) | your own install function in `apps.sh`; the Blender, Go, .NET and VS Code ones are examples |
 
-`DEFAULT` is `on` (ticked when the list opens) or `off`. The new app appears in the list the next
+`GROUP` also decides the start-menu section (Games, Internet, Media, Creative, Development,
+Office, Tools or System; other names leave the app where it puts itself). `DEFAULT` is `on`
+(ticked when the list opens) or `off`. The new app appears in the list the next
 time you run `bash setup.sh` or `bash setup.sh apps`.
 
 ## X11 or Wayland
