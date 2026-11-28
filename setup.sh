@@ -496,10 +496,21 @@ desktop_setup() {
   ok "Mint-Y-Dark-Orange, Mint-Y-Yaru icons, dark apps, Num Lock on, no event sounds"
 
   step "Wallpaper: the moon over the horizon"
+  # Two versions: a very wide one for ultrawide monitors (21:9 and wider) and a 16:9 one.
+  # With an ultrawide monitor anywhere, the wide one is used (the other monitors show its middle).
   # Copied out of this folder, so the wallpaper stays even if the folder is deleted.
-  # "zoom" fills every monitor; the very wide picture loses a bit at the sides, the moon stays centered.
-  local wp=~/.local/share/backgrounds/over-the-horizon.png
-  if install -Dm644 "$FILES/over-the-horizonWide.png" "$wp"; then
+  # "zoom" fills every monitor without stretching; the moon stays centered.
+  local sizes s ultrawide=false name=over-the-horizon.png
+  sizes=$(gdbus call --session --dest org.Cinnamon --object-path /org/Cinnamon --method org.Cinnamon.Eval \
+          'Main.layoutManager.monitors.map(m => m.width + "x" + m.height).join(" ")' 2>/dev/null \
+          | grep -oE '[0-9]+x[0-9]+')
+  [[ -n $sizes ]] || sizes=$(xrandr --listmonitors 2>/dev/null | sed -nE 's#.* ([0-9]+)/[0-9]+x([0-9]+)/.*#\1x\2#p')
+  for s in $sizes; do
+    (( ${s%x*} * 100 / ${s#*x} >= 200 )) && ultrawide=true
+  done
+  $ultrawide && name=over-the-horizonWide.png
+  local wp=~/.local/share/backgrounds/$name
+  if install -Dm644 "$FILES/$name" "$wp"; then
     gset org.cinnamon.desktop.background picture-uri "file://$wp"
     gset org.cinnamon.desktop.background picture-options 'zoom'
     gset org.cinnamon.desktop.background primary-color '#000000'
@@ -510,9 +521,9 @@ desktop_setup() {
         'picture-options': <'zoom'>, 'color-shading-type': <'solid'>, 'primary-color': <'#000000'>,
         'secondary-color': <'#000000'>}]"
     fi
-    ok "wallpaper set ($wp)"
+    ok "wallpaper set: $($ultrawide && echo 'wide version (ultrawide monitor found)' || echo '16:9 version') ($wp)"
   else
-    warn "files/over-the-horizonWide.png is missing: wallpaper left as it was"
+    warn "files/$name is missing: wallpaper left as it was"
   fi
 
   step "Mouse: Bibata cursor with drop shadow + shake to find the pointer"

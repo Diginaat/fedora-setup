@@ -29,7 +29,8 @@ with an **AMD Ryzen CPU** and an **NVIDIA GPU**. It works with any number of mon
 
 **Desktop**
 - Mint-Y-Dark-Orange theme, Mint-Y-Yaru icons, dark mode
-- Wallpaper: the moon over the horizon (`files/over-the-horizonWide.png`), zoomed to fill every monitor
+- Wallpaper: the moon over the horizon, zoomed to fill every monitor. With an ultrawide monitor
+  (21:9 or wider) it uses `files/over-the-horizonWide.png`, otherwise the 16:9 `files/over-the-horizon.png`
 - [Bibata Modern Classic](https://github.com/ful1e5/Bibata_Cursor) cursor **with a soft drop
   shadow** (right and below). `files/make-bibata-cursors.py` builds this
   `Bibata-Modern-Classic-Shadow` theme from Bibata's original vector drawings (v2.0.7 source,
