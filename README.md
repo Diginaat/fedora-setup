@@ -93,6 +93,7 @@ Accessories, Steam in both Games and Internet). The fix is a small file per app 
   0.2 s) and disappears instantly and silently.
   Shift+Print stays Cinnamon's own "save an area" shortcut.
 - Num Lock on, event sounds off, power button shuts down
+- Alt+click goes to the app instead of dragging the window (for apps that use Alt+click)
 - Fullscreen games bypass the compositor
 - **A taskbar on every monitor.** The main monitor gets the full taskbar and the others get
   menu, show desktop, window list and clock. Every window list shows the apps from all monitors.
@@ -111,26 +112,41 @@ Accessories, Steam in both Games and Internet). The fix is a small file per app 
    bash setup.sh
    ```
 
-   Windows open to choose what to set up, which apps to install (by category: open one, tick
-   its apps, then Continue), and X11 or Wayland. Then it
-   runs, with a small window showing the current step (the terminal shows the details), and at
-   the end it shows a summary and offers to reboot. Everything is asked at the start, so you
-   can walk away while it works. Everything takes about 15-30 minutes.
+   Menus in the terminal ask what to set up, which apps to install (by category: type a
+   category's number, then the numbers of the apps to tick or untick, and Enter when done),
+   and X11 or Wayland. Then it runs, and at the end it shows a summary and offers to reboot.
+   Everything is asked at the start, so you can walk away while it works. Everything takes
+   about 15-30 minutes.
+
+   The menus use Ubuntu's colors: orange and warm gray on black.
 
 You can also run one part at a time:
 
 | Command | What it does |
 |---|---|
-| `bash setup.sh` | choose what to set up (windows), then run it |
+| `bash setup.sh` | choose what to set up (terminal menus), then run it |
 | `bash setup.sh system` | updates, drivers, kernel and tuning |
 | `bash setup.sh apps` | pick and install apps (`apps vlc spotify ...` installs those straight away) |
 | `bash setup.sh desktop` | theme, cursor, wallpaper and taskbars |
 | `bash setup.sh taskbar` | only the taskbars (run again after adding a monitor) |
 | `bash setup.sh session` | only choose what starts at login: X11 or Wayland (`session x11` / `session wayland` skips the question) |
 
-Add `--text` (for example `bash setup.sh --text`) to answer in the terminal instead of in
-windows. In that mode it installs the apps that are ticked by default in `apps.sh` and not
-installed yet.
+When it isn't run from a terminal, it asks nothing and installs the apps that are ticked by
+default in `apps.sh` and not installed yet.
+
+### When the desktop is broken
+
+Everything is asked in the terminal, so the script also works without a desktop, for example
+to reinstall the NVIDIA driver or kernel, or to switch between X11 and Wayland when one of them
+no longer starts:
+
+1. On the login screen (or a black screen), press **Ctrl+Alt+F3** and log in.
+2. `cd fedora-setup` (wherever you put it), then `bash setup.sh`, or for example
+   `bash setup.sh session x11` or `bash setup.sh system`.
+3. `sudo reboot`, or press **Ctrl+Alt+F1** / **F2** to go back to the login screen.
+
+System, apps and login session work from there. Desktop and taskbars need Cinnamon running,
+so they are left out of the menu.
 
 It is safe to run again: nothing gets added twice.
 

@@ -411,26 +411,9 @@ github_login() {
   step "Sign in to GitHub"
   if gh auth status &>/dev/null; then
     ok "already signed in as $(gh api user -q .login 2>/dev/null || echo '?')"
-  elif [[ -t 0 && -t 1 ]] && ! $GUI; then
+  elif [[ -t 0 && -t 1 ]]; then
+    # Shows a code to enter at github.com/login/device: from a text console, use your phone
     gh auth login --hostname github.com --git-protocol https --web
-  elif $GUI; then
-    local log pid code="" n=0
-    log=$(mktemp)
-    echo | gh auth login --hostname github.com --git-protocol https --web >"$log" 2>&1 &
-    pid=$!
-    while [[ -z $code ]] && (( n++ < 40 )) && kill -0 "$pid" 2>/dev/null; do
-      sleep 0.5; code=$(grep -oE '\b[A-Z0-9]{4}-[A-Z0-9]{4}\b' "$log" | head -1)
-    done
-    if [[ -n $code ]]; then
-      xdg-open https://github.com/login/device &>/dev/null &
-      # The window closes by itself once GitHub confirms; Cancel stops the sign-in
-      ( tail --pid="$pid" -f /dev/null; echo 100 ) | zenity --progress --pulsate --auto-close \
-          --title="Sign in to GitHub" --width=480 \
-          --text="GitHub opened in your browser.\n\nEnter this code there (it is already copied):\n\n<span size='x-large' weight='bold'>$code</span>\n\nThis window closes when you are signed in." \
-        || kill "$pid" 2>/dev/null
-    fi
-    wait "$pid" 2>/dev/null
-    rm -f "$log"
   fi
   if gh auth status &>/dev/null; then
     gh auth setup-git && ok "signed in as $(gh api user -q .login 2>/dev/null); git uses it for github.com"

@@ -16,6 +16,7 @@
 #             The list is in apps.sh; adding an app there is one line.
 #    desktop: Mint-Y-Dark-Orange theme, Mint-Y-Yaru icons, Bibata cursor with drop shadow, shake-to-grow
 #             cursor (grows up to 8x, sharp), Num Lock on, no event sounds, power button = shut down,
+#             Alt+click goes to the app (does not drag the window),
 #             a taskbar on EVERY monitor, each showing the apps from all monitors,
 #             Print key like Windows 11: select any area -> copied to clipboard AND saved,
 #             moon-over-the-horizon wallpaper
@@ -28,8 +29,8 @@
 #         git clone https://github.com/Diginaat/fedora-setup.git
 #         cd fedora-setup
 #    3. In that folder, run as your normal user (NOT with sudo):
-#         bash setup.sh            windows to pick what to set up and which apps, then it runs
-#                                  (15-30 min for everything); then reboot
+#         bash setup.sh            menus in the terminal to pick what to set up and which apps,
+#                                  then it runs (15-30 min for everything); then reboot
 #         bash setup.sh system     only drivers, kernel and tuning
 #         bash setup.sh apps       only pick and install apps
 #                                  (or straight away: bash setup.sh apps vlc spotify ...)
@@ -37,17 +38,20 @@
 #         bash setup.sh taskbar    only the taskbars (run again after adding a monitor)
 #         bash setup.sh session    only choose what starts at login: X11 or Wayland
 #                                  (or straight away: bash setup.sh session x11 / wayland)
-#         Add --text (bash setup.sh --text ...) to answer in the terminal instead of in windows;
-#         without a terminal question it then installs the apps ticked by default in apps.sh
-#         that are not installed yet.
+#         All menus are in the terminal, so it also works from a text console when the desktop
+#         is broken: press Ctrl+Alt+F3, log in, cd to this folder, run bash setup.sh
+#         (system, apps and session work there; desktop and taskbar need Cinnamon running).
+#         Not run from a terminal, it asks nothing and installs the apps ticked by default
+#         in apps.sh that are not installed yet.
 #  Safe to run again: nothing gets added twice.
 # ==========================================================================================
 set -uo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 FILES=$HERE/files
-TEXT=false
-[[ ${1:-} == --text ]] && { TEXT=true; shift; }
+# All questions are asked in the terminal, so this also works from a text console
+# (Ctrl+Alt+F3) when the desktop is broken. --text is still accepted from older versions.
+[[ ${1:-} == --text ]] && shift
 MODE=${1:-all}
 SESSION=""        # x11 or wayland; asked for when empty
 APPS_GIVEN=()     # apps named on the command line: bash setup.sh apps vlc spotify
@@ -62,35 +66,30 @@ MARK_END="# <<< optimize-performance.sh <<<"
 
 WARNINGS=()
 STEP=0
-PROGRESS=false    # true while the progress window is open
-ok()   { echo "  OK    $*"; }
-warn() { echo "  WARN  $*"; WARNINGS+=("$*"); }
-die()  {
-  echo; echo "  ERROR $*"
-  progress_end
-  $GUI && zenity --error --title="PC setup" --width=460 --text="$*" 2>/dev/null
-  exit 1
-}
-step() {
-  STEP=$((STEP + 1)); echo; echo "== $STEP. $* =="
-  # In a subshell, so a closed progress window can never stop the script
-  if $PROGRESS; then
-    local t="$STEP. $*"; t=${t//&/&amp;}; t=${t//</&lt;}; t=${t//>/&gt;}
-    ( echo "# $t" >&3 ) 2>/dev/null || PROGRESS=false
+
+# Colors like Ubuntu: orange #E95420 and warm gray #AEA79F on black. A text console
+# (Ctrl+Alt+F3) has 16 colors: there its orange-brown and light gray are used.
+C_O="" C_OB="" C_G="" C_BAR="" C_0=""
+if [[ -t 1 && -z ${NO_COLOR:-} && ${TERM:-dumb} != dumb ]]; then
+  if [[ ${COLORTERM:-} == *truecolor* || ${COLORTERM:-} == *24bit* ]]; then
+    _o='38;2;233;84;32' _g='38;2;174;167;159' _bg='48;2;233;84;32' _b='1;'
+  elif [[ $TERM == linux ]]; then
+    _o='33' _g='37' _bg='43' _b=''   # bold would turn orange into yellow here
+  else
+    _o='38;5;202' _g='38;5;248' _bg='48;5;202' _b='1;'
   fi
-}
-# A small window that shows which step is running (the terminal shows the details)
-progress_start() {
-  $GUI || return 0
-  exec 3> >(zenity --progress --pulsate --no-cancel --auto-close --title="PC setup" --width=560 \
-                   --text="Starting ..." 2>/dev/null)
-  PROGRESS=true
-}
-progress_end() {
-  $PROGRESS || return 0
-  ( echo 100 >&3 ) 2>/dev/null; exec 3>&-
-  PROGRESS=false
-}
+  C_O=$'\e['"${_o}m"                    # orange
+  C_OB=$'\e['"${_b}${_o}m"              # bold orange
+  C_G=$'\e['"${_g}m"                    # gray
+  C_BAR=$'\e['"${_b}30;${_bg}m"         # black on orange: titles
+  C_0=$'\e[0m'
+  unset _o _g _bg _b
+fi
+title() { echo; echo "$C_BAR $* $C_0"; }
+ok()   { echo "  ${C_O}OK$C_0    $*"; }
+warn() { echo "  ${C_OB}WARN$C_0  $*"; WARNINGS+=("$*"); }
+die()  { echo; echo "  ${C_BAR}ERROR$C_0 $*"; exit 1; }
+step() { STEP=$((STEP + 1)); title "$STEP. $*"; }
 
 if [[ $EUID -eq 0 ]]; then
   echo "Run this as your normal user, not with sudo (it asks for your password itself)."; exit 1
@@ -99,7 +98,6 @@ usage() { sed -n '3,/^# =====/p' "${BASH_SOURCE[0]}" | sed '$d'; exit 1; }
 case $MODE in all|system|apps|desktop|taskbar|session) ;; *) usage ;; esac
 case $SESSION in ''|x11|wayland) ;; *) usage ;; esac
 . /etc/os-release
-GUI=false
 [[ ${ID:-} == fedora ]] || die "This script is made for Fedora (this is: ${PRETTY_NAME:-unknown})."
 [[ -f $HERE/apps.sh ]] || die "apps.sh is missing: keep it next to setup.sh."
 . "$HERE/apps.sh"
@@ -110,8 +108,6 @@ IN_CINNAMON=false
 [[ ${XDG_CURRENT_DESKTOP:-} == *Cinnamon* && -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] && IN_CINNAMON=true
 ON_WAYLAND=false
 [[ ${XDG_SESSION_TYPE:-} == wayland ]] && ON_WAYLAND=true
-# Windows (zenity) when there is a desktop to show them on, unless --text was given
-if ! $TEXT && [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] && command -v zenity &>/dev/null; then GUI=true; fi
 CACHY=true
 GITHUB_LOGIN=false   # set by the Git app: sign in to GitHub at the end of the run
 CHOSEN_APPS=()       # the app IDs to install (picked in choose_apps)
@@ -120,17 +116,7 @@ SUDO_STARTED=false
 need_sudo() {
   $SUDO_STARTED && return
   if ! sudo -n true 2>/dev/null; then
-    if $GUI; then
-      local pw tries=0
-      until sudo -n true 2>/dev/null; do
-        (( tries++ < 3 )) || die "your password is needed for this part."
-        pw=$(zenity --password --title="PC setup: your password" 2>/dev/null) || die "your password is needed for this part."
-        printf '%s\n' "$pw" | sudo -S -v -p '' 2>/dev/null
-      done
-      pw=""
-    else
-      sudo -v || die "your password is needed for this part."
-    fi
+    sudo -v || die "your password is needed for this part."
   fi
   ( while kill -0 $$ 2>/dev/null; do sudo -n true 2>/dev/null; sleep 50; done ) &>/dev/null &
   SUDO_STARTED=true
@@ -254,7 +240,7 @@ system_setup() {
   fi
 
   step "Tools this setup uses"
-  local tools=(rpmfusion-free-appstream-data rpmfusion-nonfree-appstream-data flatpak zenity
+  local tools=(rpmfusion-free-appstream-data rpmfusion-nonfree-appstream-data flatpak
                tuned tuned-ppd mint-y-theme mint-y-icons python3-gobject python3-cairo librsvg2 libXfixes
                libnotify wl-clipboard)
   sudo dnf -y install --skip-unavailable "${tools[@]}" &>/dev/null || warn "some tools failed to install"
@@ -482,9 +468,11 @@ desktop_setup() {
   gset org.cinnamon.desktop.peripherals.keyboard numlock-state true
   gset org.cinnamon.desktop.sound event-sounds false
   gset org.cinnamon.settings-daemon.plugins.power button-power 'shutdown'
+  # Alt+click goes to the app instead of dragging the window (apps that need Alt+click)
+  gset org.cinnamon.desktop.wm.preferences mouse-button-modifier ''
   # Fullscreen games skip the compositor: less input lag, more FPS
   gset org.cinnamon.muffin unredirect-fullscreen-windows true
-  ok "Mint-Y-Dark-Orange, Mint-Y-Yaru icons, dark apps, Num Lock on, no event sounds"
+  ok "Mint-Y-Dark-Orange, Mint-Y-Yaru icons, dark apps, Num Lock on, no event sounds, no Alt+drag"
 
   step "Wallpaper: the moon over the horizon"
   # Two versions: a very wide one for ultrawide monitors (21:9 and wider) and a 16:9 one.
@@ -695,23 +683,13 @@ current_session() {  # x11 or wayland: what starts at the next login
 choose_session() {
   [[ -n $SESSION ]] && return
   local def ans; def=$(current_session)
-  if $GUI; then
-    ans=$(zenity --list --radiolist --title="PC setup: login session" --width=640 --height=260 --ok-label="Next" \
-          --text="Which desktop should start when you log in?\nYou can switch later on the login screen." \
-          --column="" --column=id --column="Session" --column="" --hide-column=2 --print-column=2 \
-          "$([[ $def == x11 ]] && echo TRUE || echo FALSE)" x11 "X11" "Everything this script sets up works (recommended)" \
-          "$([[ $def == wayland ]] && echo TRUE || echo FALSE)" wayland "Wayland" "Newer. Not working there yet: NVIDIA PowerMizer" \
-          2>/dev/null) || cancelled
-    SESSION=${ans:-$def}; return
-  fi
   if [[ ! -t 0 ]]; then SESSION=$def; return; fi   # not run from a terminal: keep what is set
-  echo
-  echo "Which desktop should start when you log in?"
-  echo "  1) X11      everything this script sets up works (recommended)"
-  echo "  2) Wayland  newer. Not working there yet: NVIDIA PowerMizer (the GPU minimum clock still works)"
-  echo "  You can switch later on the login screen, or with: bash $0 session"
+  title "Which desktop should start when you log in?"
+  echo "  ${C_OB} 1)$C_0 X11      ${C_G}everything this script sets up works (recommended)$C_0"
+  echo "  ${C_OB} 2)$C_0 Wayland  ${C_G}newer. Not working there yet: NVIDIA PowerMizer (the GPU minimum clock still works)$C_0"
+  echo "  ${C_G}You can switch later on the login screen, or with: bash $0 session$C_0"
   while :; do
-    read -rp "Choose 1 or 2 [$([[ $def == wayland ]] && echo 2 || echo 1)]: " ans
+    read -rp "  Choose 1 or 2 [$([[ $def == wayland ]] && echo 2 || echo 1)]: " ans || cancelled
     case ${ans,,} in
       '')        SESSION=$def; break ;;
       1|x11)     SESSION=x11; break ;;
@@ -855,9 +833,47 @@ PY
 
 # ==========================================================================================
 # The questions, all asked at the start so a long run never waits for an answer halfway.
+# They are plain terminal menus, so they also work from a text console (Ctrl+Alt+F3).
 cancelled() { echo "Cancelled: nothing was changed."; exit 0; }
 PARTS=""                      # the parts that run, e.g. " system apps desktop taskbar session "
 has() { [[ $PARTS == *" $1 "* ]]; }
+# A number from a menu answer: 1 .. MAX, or empty when it is not one ("08" is 8, not octal)
+menu_number() {  # ANSWER MAX
+  [[ $1 =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= $2 )) && echo $((10#$1))
+}
+
+# A list where you tick and untick by number. Type several at once (1 3 5), a = all,
+# n = none, Enter = done. q returns 1 (cancel, or back in the app categories).
+# checklist QWORD ON NAME DESC NOTE ID...   (ON NAME DESC NOTE: names of associative arrays)
+checklist() {
+  local qword=$1; local -n _on=$2 _name=$3 _desc=$4 _note=$5; shift 5
+  local _ids=("$@") _id _i _n _w=4 _ans _box
+  for _id in "${_ids[@]}"; do (( ${#_name[$_id]} > _w )) && _w=${#_name[$_id]}; done
+  while :; do
+    for _i in "${!_ids[@]}"; do
+      _id=${_ids[_i]}
+      if [[ ${_on[$_id]} == TRUE ]]; then _box="$C_O[x]$C_0"; else _box="$C_G[ ]$C_0"; fi
+      printf "  $C_OB%2d)$C_0 %s %-${_w}s  $C_G%s$C_0%s\n" $((_i + 1)) "$_box" "${_name[$_id]}" \
+        "${_desc[$_id]}" "${_note[$_id]:+  $C_O(${_note[$_id]})$C_0}"
+    done
+    printf "  ${C_G}Numbers to tick/untick (like: 1 3), a = all, n = none, Enter = done, q = %s$C_0\n" "$qword"
+    read -rp "  > " _ans || return 1
+    case ${_ans,,} in
+      '') return 0 ;;
+      q)  return 1 ;;
+      a)  for _id in "${_ids[@]}"; do _on[$_id]=TRUE; done; continue ;;
+      n)  for _id in "${_ids[@]}"; do _on[$_id]=FALSE; done; continue ;;
+    esac
+    for _n in ${_ans//,/ }; do
+      if _i=$(menu_number "$_n" ${#_ids[@]}); then
+        _id=${_ids[_i - 1]}
+        if [[ ${_on[$_id]} == TRUE ]]; then _on[$_id]=FALSE; else _on[$_id]=TRUE; fi
+      else
+        echo "  $C_O'$_n' is not on the list$C_0"
+      fi
+    done
+  done
+}
 
 choose_parts() {
   case $MODE in
@@ -865,23 +881,27 @@ choose_parts() {
     desktop) PARTS=" desktop taskbar session "; return ;;
     *)       PARTS=" $MODE "; return ;;
   esac
-  PARTS=" system apps session "
-  $IN_CINNAMON && PARTS=" system apps desktop taskbar session "
-  $GUI || return 0
-  local rows=(TRUE system "System" "Fedora updates, NVIDIA driver, CachyOS kernel, speed tuning"
-              TRUE apps   "Apps"   "You pick them on the next screen")
-  if $IN_CINNAMON; then
-    rows+=(TRUE desktop "Desktop" "Theme, icons, cursor, wallpaper, Print key screenshots"
-           TRUE taskbar "Taskbars" "A taskbar on every monitor")
+  local ids=(system apps) id
+  $IN_CINNAMON && ids+=(desktop taskbar)
+  ids+=(session)
+  declare -A on=() none=() \
+    name=([system]="System" [apps]="Apps" [desktop]="Desktop" [taskbar]="Taskbars" [session]="Login session") \
+    desc=([system]="Fedora updates, NVIDIA driver, CachyOS kernel, speed tuning"
+          [apps]="you pick them next"
+          [desktop]="theme, icons, cursor, wallpaper, Print key screenshots"
+          [taskbar]="a taskbar on every monitor"
+          [session]="X11 or Wayland (you choose next)")
+  for id in "${ids[@]}"; do on[$id]=TRUE; done
+  if [[ -t 0 ]]; then
+    title "What should be set up?"
+    echo "  ${C_G}Everything is safe to run again: nothing gets added twice.$C_0"
+    $IN_CINNAMON || echo "  ${C_G}Desktop and Taskbars are not listed: they need the Cinnamon desktop to be running.$C_0"
+    checklist cancel on name desc none "${ids[@]}" || cancelled
   fi
-  rows+=(TRUE session "Login session" "X11 or Wayland (you choose next)")
-  local out
-  out=$(zenity --list --checklist --title="PC setup" --width=680 --height=380 --ok-label="Next" \
-        --text="<b>What should be set up?</b>\nEverything is safe to run again: nothing gets added twice." \
-        --column="" --column=id --column="Part" --column="What it does" --hide-column=2 --print-column=2 \
-        --separator=" " "${rows[@]}" 2>/dev/null) || cancelled
-  [[ -n $out ]] || cancelled
-  PARTS=" $out "
+  PARTS=" "
+  for id in "${ids[@]}"; do [[ ${on[$id]} == TRUE ]] && PARTS+="$id "; done
+  [[ $PARTS == " " ]] && cancelled
+  return 0
 }
 
 choose_apps() {
@@ -902,50 +922,48 @@ choose_apps() {
     TICK[$id]=FALSE; [[ ${APP_DEFAULT[$id]} == on && -z ${INSTALLED[$id]} ]] && TICK[$id]=TRUE
     [[ " ${groups[*]} " == *" ${APP_GROUP[$id]} "* ]] || groups+=("${APP_GROUP[$id]}")
   done
-  if $GUI; then
-    # The categories first; open one to tick its apps; Continue when done
-    local rows names n t out rc
+  if [[ -t 0 ]]; then
+    # The categories first; open one to tick its apps; Enter when done
+    local names n t i ans w=4
+    for g in "${groups[@]}"; do (( ${#g} > w )) && w=${#g}; done
     while :; do
-      rows=()
-      for g in "${groups[@]}"; do
-        names=""; n=0; t=0
+      title "Which apps should be installed?"
+      echo "  ${C_G}Open a category to tick its apps. Installed apps start unticked: tick one to update it.$C_0"
+      echo "  ${C_G}Unticking never removes anything.$C_0"
+      for i in "${!groups[@]}"; do
+        g=${groups[i]}; names=""; n=0; t=0
         for id in "${APP_IDS[@]}"; do
           [[ ${APP_GROUP[$id]} == "$g" ]] || continue
           n=$((n + 1))
           [[ ${TICK[$id]} == TRUE ]] && { t=$((t + 1)); names+="${names:+, }${APP_NAME[$id]}"; }
         done
-        rows+=("$g" "$t of $n" "${names:-—}")
+        printf "  $C_OB%2d)$C_0 %-${w}s  $C_O%2d$C_0 of %-2d ticked\n" $((i + 1)) "$g" "$t" "$n"
+        [[ -n $names ]] && fold -s -w 70 <<<"$names" | sed "s/^/        $C_G/; s/\$/$C_0/"
       done
-      out=$(zenity --list --title="PC setup: apps" --width=900 --height=460 \
-            --text="<b>Which apps should be installed?</b>\nOpen a category to tick its apps, then press Continue.\nInstalled apps start unticked: tick one to update it. Unticking never removes anything." \
-            --column="Category" --column="Ticked" --column="Will be installed" \
-            --ok-label="Open category" --extra-button="Continue" --cancel-label="Cancel" \
-            "${rows[@]}" 2>/dev/null)
-      rc=$?
-      [[ $out == Continue ]] && break
-      (( rc == 0 )) || cancelled
-      [[ -n $out ]] && choose_in_group "${out%%|*}"
+      echo "  ${C_G}Category number, Enter = continue, q = cancel$C_0"
+      read -rp "  > " ans || cancelled
+      case ${ans,,} in
+        '') break ;;
+        q)  cancelled ;;
+      esac
+      if i=$(menu_number "$ans" ${#groups[@]}); then choose_in_group "${groups[i - 1]}"
+      else echo "  $C_O'$ans' is not on the list$C_0"; fi
     done
   fi
   for id in "${APP_IDS[@]}"; do [[ ${TICK[$id]} == TRUE ]] && CHOSEN_APPS+=("$id"); done
   return 0
 }
 
-choose_in_group() {  # GROUP: tick its apps (Back keeps the ticks as they were)
-  local g=$1 id rows=() out picked
+choose_in_group() {  # GROUP: tick its apps (q = back, keeps the ticks as they were)
+  local g=$1 id ids=()
+  declare -A before=()
   for id in "${APP_IDS[@]}"; do
     [[ ${APP_GROUP[$id]} == "$g" ]] || continue
-    rows+=("${TICK[$id]}" "$id" "${APP_NAME[$id]}" "${APP_DESC[$id]}" "${INSTALLED[$id]}")
+    ids+=("$id"); before[$id]=${TICK[$id]}
   done
-  out=$(zenity --list --checklist --title="PC setup: $g" --width=900 --height=460 \
-        --text="<b>$g</b>: tick the apps to install." --ok-label="Done" --cancel-label="Back" \
-        --column="" --column=id --column="App" --column="What it is" --column="" \
-        --hide-column=2 --print-column=2 --separator=" " "${rows[@]}" 2>/dev/null) || return 0
-  picked=" $out "
-  for id in "${APP_IDS[@]}"; do
-    [[ ${APP_GROUP[$id]} == "$g" ]] || continue
-    if [[ $picked == *" $id "* ]]; then TICK[$id]=TRUE; else TICK[$id]=FALSE; fi
-  done
+  title "$g: tick the apps to install"
+  checklist back TICK APP_NAME APP_DESC INSTALLED "${ids[@]}" && return 0
+  for id in "${ids[@]}"; do TICK[$id]=${before[$id]}; done
 }
 
 # Name and email for git commits, when Git is chosen and git does not know them yet
@@ -953,42 +971,36 @@ ask_git_identity() {
   [[ " ${CHOSEN_APPS[*]} " == *" git "* ]] || return 0
   GIT_NAME=$(git config --global user.name 2>/dev/null); GIT_EMAIL=$(git config --global user.email 2>/dev/null)
   [[ -n $GIT_NAME && -n $GIT_EMAIL ]] && return 0
-  if $GUI; then
-    local out
-    out=$(zenity --forms --title="PC setup: Git" --width=460 --ok-label="Next" --separator=$'\t' \
-          --text="Your name and email for git commits\n(GitHub shows them on your commits)" \
-          --add-entry="Name" --add-entry="Email" 2>/dev/null) || return 0
-    IFS=$'\t' read -r GIT_NAME GIT_EMAIL <<<"$out"
-  elif [[ -t 0 ]]; then
-    read -rp "Your name for git commits: " GIT_NAME
-    read -rp "Your email for git commits: " GIT_EMAIL
-  fi
+  [[ -t 0 ]] || return 0
+  title "Git: your name and email for commits (GitHub shows them on your commits)"
+  read -rp "  Name:  " GIT_NAME
+  read -rp "  Email: " GIT_EMAIL
 }
 
 confirm_start() {
-  $GUI || return 0
-  local list="" id
-  has system  && list+="\n  •  System: updates, drivers, kernel, tuning"
+  [[ -t 0 ]] || return 0
+  local id ans
+  title "Ready to set up"
+  has system && echo "  ${C_O}•$C_0 System: updates, drivers, kernel, tuning"
   if has apps; then
-    list+="\n  •  ${#CHOSEN_APPS[@]} app(s)"
-    for id in "${CHOSEN_APPS[@]}"; do list+="\n        ${APP_NAME[$id]}"; done
+    echo "  ${C_O}•$C_0 ${#CHOSEN_APPS[@]} app(s)"
+    for id in "${CHOSEN_APPS[@]}"; do echo "      $C_G${APP_NAME[$id]}$C_0"; done
   fi
-  has desktop && list+="\n  •  Desktop look"
-  has taskbar && list+="\n  •  Taskbars"
-  has session && list+="\n  •  Login session: $([[ $SESSION == wayland ]] && echo Wayland || echo X11)"
-  list=${list//&/&amp;}
-  zenity --question --title="PC setup" --width=460 --ok-label="Start" --cancel-label="Cancel" \
-    --text="<b>Ready to set up:</b>\n$list\n\nThis can take a while (15-30 min for everything).\nThe terminal shows the details." \
-    2>/dev/null || cancelled
+  has desktop && echo "  ${C_O}•$C_0 Desktop look"
+  has taskbar && echo "  ${C_O}•$C_0 Taskbars"
+  has session && echo "  ${C_O}•$C_0 Login session: $([[ $SESSION == wayland ]] && echo Wayland || echo X11)"
+  if has system || has apps; then echo "  ${C_G}This can take a while (15-30 min for everything).$C_0"; fi
+  read -rp "  Start? [Y/n] " ans || cancelled
+  [[ -z $ans || ${ans,,} == y* ]] || cancelled
 }
 
 # ==========================================================================================
 finish() {
   local msg
   if (( ${#WARNINGS[@]} )); then
-    msg="== Finished with ${#WARNINGS[@]} warning(s): =="$'\n'"$(printf '  - %s\n' "${WARNINGS[@]}")"
+    msg="$C_BAR Finished with ${#WARNINGS[@]} warning(s): $C_0"$'\n'"$(printf "  $C_OB-$C_0 %s\n" "${WARNINGS[@]}")"
   else
-    msg="== Finished without problems =="
+    msg="$C_BAR Finished without problems $C_0"
   fi
   if has system; then
     msg+=$'\n'$(cat <<'EOF'
@@ -1016,12 +1028,11 @@ EOF
 )
   fi
   echo; echo "$msg"
-  $GUI || return 0
-  zenity --text-info --title="PC setup: finished" --width=760 --height=560 <<<"$msg" 2>/dev/null
-  if has system; then
-    zenity --question --title="PC setup" --width=420 --ok-label="Reboot now" --cancel-label="Later" \
-      --text="Reboot now to start the new kernel and driver?" 2>/dev/null && systemctl reboot
+  if has system && [[ -t 0 ]]; then
+    local ans
+    read -rp "  Reboot now to start the new kernel and driver? [y/N] " ans && [[ ${ans,,} == y* ]] && systemctl reboot
   fi
+  return 0
 }
 
 if [[ $MODE == desktop || $MODE == taskbar ]] && ! $IN_CINNAMON; then
@@ -1034,7 +1045,6 @@ has session && choose_session
 confirm_start
 if has system || has apps || has desktop; then need_sudo; fi
 
-progress_start
 if [[ $MODE == all ]] && ! $IN_CINNAMON; then
   warn "not inside a Cinnamon desktop: desktop and taskbars skipped (log in to Cinnamon, then: bash $0 desktop)"
 fi
@@ -1043,6 +1053,5 @@ has apps    && apps_setup
 has desktop && desktop_setup
 has taskbar && taskbar_setup
 has session && session_setup
-progress_end
 $GITHUB_LOGIN && github_login
 finish
