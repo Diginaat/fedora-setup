@@ -134,6 +134,19 @@ You can also run one part at a time:
 When it isn't run from a terminal, it asks nothing and installs the apps that are ticked by
 default in `apps.sh` and not installed yet.
 
+### NVIDIA 620 and multiple monitors
+
+With two or more monitors connected, `system` and `session wayland` check for an installed
+NVIDIA 620 module that supports the [flip timeout workaround](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1553).
+Setup uses sudo to add `nvidia_modeset.opportunistic_flip_sync=0` to all kernel boot entries.
+This also affects X11 and stays in place after driver upgrades. To apply it on an existing
+installation, run `bash setup.sh session wayland` with both displays connected and reboot.
+Check that `cat /sys/module/nvidia_modeset/parameters/opportunistic_flip_sync` prints `N`.
+
+To undo the workaround, run
+`sudo grubby --update-kernel=ALL --remove-args="nvidia_modeset.opportunistic_flip_sync"`
+and reboot.
+
 ### When the desktop is broken
 
 Everything is asked in the terminal, so the script also works without a desktop, for example

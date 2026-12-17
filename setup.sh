@@ -698,6 +698,37 @@ choose_session() {
   done
 }
 
+# NVIDIA bug 7126445: simultaneous flips can stall multiple displays at login.
+# https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1553
+FLIP_SYNC_REBOOT=false
+configure_nvidia_flip_sync() {
+  $HAVE_NVIDIA || return 0
+  local k output count=0 arg=nvidia_modeset.opportunistic_flip_sync=0
+  for output in /sys/class/drm/card*-*/status; do
+    [[ -r $output ]] && grep -qx connected "$output" && (( ++count ))
+  done
+  (( count >= 2 )) || return 0
+
+  # Check the modules on disk so this also works before the first reboot.
+  for k in $(installed_kernels); do
+    [[ $(modinfo -k "$k" -F version nvidia_modeset 2>/dev/null) == 620.* ]] || continue
+    modinfo -k "$k" -F parm nvidia_modeset 2>/dev/null | grep -q '^opportunistic_flip_sync:' || continue
+    step "NVIDIA 620 multi-monitor workaround"
+    need_sudo
+    if ! sudo grubby --update-kernel=ALL --args="$arg"; then
+      warn "could not set $arg. Check the boot entries before trying Wayland."
+      return 1
+    fi
+    ok "set $arg for all boot entries"
+    if [[ $(cat /sys/module/nvidia_modeset/parameters/opportunistic_flip_sync 2>/dev/null) != N ]]; then
+      FLIP_SYNC_REBOOT=true
+      ok "reboot before starting Wayland to apply the NVIDIA workaround"
+    fi
+    return 0
+  done
+  return 0
+}
+
 session_setup() {
   if [[ $SESSION == wayland ]]; then step "Login session: Wayland"; else step "Login session: X11"; fi
   if [[ ! -f $(session_file "$SESSION") ]]; then
@@ -715,7 +746,7 @@ session_setup() {
   fi
   ok "next login starts: $([[ $SESSION == wayland ]] && echo 'Cinnamon (Wayland)' || echo 'Cinnamon (X11)')"
   local now=x11; $ON_WAYLAND && now=wayland
-  if $IN_CINNAMON && [[ $now != "$SESSION" ]]; then
+  if $IN_CINNAMON && ! $FLIP_SYNC_REBOOT && [[ $now != "$SESSION" ]]; then
     ok "this desktop is still $now: log out and back in to switch"
   fi
   if [[ $SESSION == wayland ]]; then
@@ -1052,6 +1083,11 @@ has system  && system_setup
 has apps    && apps_setup
 has desktop && desktop_setup
 has taskbar && taskbar_setup
+if has system || { has session && [[ $SESSION == wayland ]]; }; then
+  if ! configure_nvidia_flip_sync && has session && [[ $SESSION == wayland ]]; then
+    die "Wayland login left unchanged because the NVIDIA workaround failed."
+  fi
+fi
 has session && session_setup
 $GITHUB_LOGIN && github_login
 finish
