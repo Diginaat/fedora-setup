@@ -12,7 +12,7 @@
 #             kernel options, memory/disk/CPU/GPU tuning, "Performance" power profile
 #    apps   : you pick them from a list: Steam, Lutris, Discord, Brave, VLC, Spotify, Blender,
 #             ArtCraft Launcher, Krita, Tahoma2D, VS Code, Git + GitHub sign-in, Go, .NET, Docker,
-#             Claude Code, Codex, OpenCode, Timeshift ... (picked by category)
+#             Claude Code, Codex, OpenCode, Snapper + Btrfs Assistant ... (picked by category)
 #             The list is in apps.sh; adding an app there is one line.
 #    desktop: Mint-Y-Dark-Orange theme, Mint-Y-Yaru icons, Bibata cursor with drop shadow, shake-to-grow
 #             cursor (grows up to 8x, sharp), Num Lock on, no event sounds, power button = shut down,

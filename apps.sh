@@ -51,7 +51,8 @@ catalog() {
   app claude     AI           on   "Claude Code"               "Anthropic's AI coding assistant in the terminal" run    install_claude
   app codex      AI           on   "Codex"                     "OpenAI's AI coding assistant in the terminal" run      install_codex
   app opencode   AI           on   "OpenCode"                  "Open-source AI coding assistant in the terminal" run   install_opencode
-  app timeshift  System       on   "Timeshift"                 "System snapshots: undo a bad update"          dnf      timeshift
+  app snapper    System       on   "Snapper + Btrfs Assistant" "Manage Btrfs snapshots in a graphical app"    dnf      snapper btrfs-assistant
+  app timeshift  System       off   "Timeshift"                 "System snapshots: undo a bad update"          dnf      timeshift
 }
 
 # ==========================================================================================

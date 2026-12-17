@@ -50,7 +50,8 @@ with an **AMD Ryzen CPU** and an **NVIDIA GPU**. It works with any number of mon
 | AI | Claude Code | Anthropic's installer |
 | AI | Codex | OpenAI's installer (checks every download's SHA-256) |
 | AI | OpenCode, newest | [anomalyco/opencode](https://github.com/anomalyco/opencode) releases (checksum-verified), in `~/.opencode/bin` so `opencode upgrade` works |
-| System | Timeshift (system snapshots, to undo a bad update) | Fedora |
+| System | Snapper + Btrfs Assistant (Btrfs snapshots and graphical management, selected by default) | Fedora |
+| System | Timeshift (optional) | Fedora |
 
 The .NET versions come from Microsoft's own list, so they move along by themselves. Versions
 Microsoft no longer supports (.NET 9 and 8 since 10 November 2026) are listed but not ticked.
