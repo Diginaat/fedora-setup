@@ -597,7 +597,7 @@ EOF
       dbus-send --session --print-reply --dest=org.Cinnamon /org/Cinnamon org.Cinnamon.ReloadXlet \
         string:"$ext" string:'EXTENSION' &>/dev/null
     fi
-    ok "shake-cursor for Wayland (Cinnamon extension $ext, same settings file)"
+    ok "Wayland shake-cursor installed ($ext, 8 ms idle sampling, full-rate enlarged tracking)"
   else
     warn "files/$ext is missing: no shake-cursor on Wayland"
   fi

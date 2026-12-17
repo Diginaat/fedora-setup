@@ -783,6 +783,10 @@ class ShakeCursor {
 
     onMove(x, y) {
         const t = now();
+        // Sample only the idle shake detector. Keep active tracking at full rate.
+        if (!this.active && t - (this.lastShakeSample ?? -Infinity) < 0.008)
+            return;
+        this.lastShakeSample = t;
         const moved = this.lastPos ? Math.hypot(x - this.lastPos[0], y - this.lastPos[1]) : 0;
         this.lastPos = [x, y];
         const [, , mods] = global.get_pointer();
@@ -797,6 +801,10 @@ class ShakeCursor {
     }
 
     onButton(pressed) {
+        if (pressed) {
+            this.detector.reset();
+            this.lastShakeSample = -Infinity;
+        }
         if (this.active && pressed) {
             this.clicked = true;
             this.shrink(now());

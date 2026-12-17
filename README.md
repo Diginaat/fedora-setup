@@ -80,7 +80,9 @@ Accessories, Steam in both Games and Internet). The fix is a small file per app 
   hide the pointer, so there it is the Cinnamon extension `files/cursor-shake@pc-setup`, which
   reads the same settings (each one stays idle in the other session). Wayland apps give Cinnamon
   a cursor picture rather than its name, so the extension recognises the picture by comparing
-  it with the cursor theme's own images.
+  it with the cursor theme's own images. While the pointer is at normal size, the extension
+  checks for shakes at most once every 8 ms. It follows every movement while enlarged and
+  clears shake history on button presses. The mouse polling rate stays unchanged.
 - **Screenshots like Windows 11:** press Print and every monitor freezes and darkens. Drag over
   any area, on any monitor, and let go. The screenshot is copied to the clipboard and saved as
   `~/Pictures/Screenshots/Screenshot YYYY-MM-DD HHMMSS.png`. A notification shows it, and
