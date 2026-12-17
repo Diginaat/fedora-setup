@@ -1,0 +1,9 @@
+#!/usr/bin/bash
+# Managed by setup.sh. Select by RPM name so the four variants stay distinct.
+[[ $1 == add || $1 == remove ]] || exit 0
+while read -r version; do
+  [[ $version == [0-9]* && -f /boot/vmlinuz-$version ]] || continue
+  [[ $1 == remove && $version == "$2" ]] && continue
+  grubby --set-default "/boot/vmlinuz-$version" >/dev/null && break
+done < <(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' @PACKAGE@-core | sort -Vr)
+exit 0

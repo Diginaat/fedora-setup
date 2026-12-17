@@ -8,7 +8,7 @@
 #  WHAT IT SETS UP
 #    system : Fedora updates, RPM Fusion, NVIDIA driver (+CUDA, +32-bit libs for Steam),
 #             NVIDIA's CUDA toolkit (nvcc ...; the driver stays RPM Fusion's),
-#             CachyOS kernel (the Fedora kernel stays in the boot menu as a fallback),
+#             choice of Fedora or CachyOS (standard, LTS or RT-BORE),
 #             kernel options, memory/disk/CPU/GPU tuning, "Performance" power profile
 #    apps   : you pick them from a list: Steam, Lutris, Discord, Brave, VLC, Spotify, Blender,
 #             ArtCraft Launcher, Krita, Tahoma2D, VS Code, Git + GitHub sign-in, Go, .NET, Docker,
@@ -108,7 +108,8 @@ IN_CINNAMON=false
 [[ ${XDG_CURRENT_DESKTOP:-} == *Cinnamon* && -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] && IN_CINNAMON=true
 ON_WAYLAND=false
 [[ ${XDG_SESSION_TYPE:-} == wayland ]] && ON_WAYLAND=true
-CACHY=true
+KERNEL_PKG=kernel-cachyos
+KERNEL_LABEL="CachyOS standard"
 GITHUB_LOGIN=false   # set by the Git app: sign in to GitHub at the end of the run
 CHOSEN_APPS=()       # the app IDs to install (picked in choose_apps)
 
@@ -134,10 +135,36 @@ ensure_rpmfusion() {
 
 # Versions like 7.3.5-2.cachyos1.fc45.x86_64 of every installed Fedora / CachyOS kernel
 installed_kernels() {
-  rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' kernel-core kernel-cachyos-core 2>/dev/null | grep -v 'not installed'
+  rpm -qa --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' kernel-core kernel-cachyos-core kernel-cachyos-lts-core kernel-cachyos-rt-core
 }
-newest_cachyos() {
-  rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' kernel-cachyos-core 2>/dev/null | grep -v 'not installed' | sort -V | tail -1
+newest_kernel() {
+  rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' "$1-core" 2>/dev/null | grep -E '^[0-9]' | sort -V | tail -1
+}
+choose_kernel() {
+  local answer
+  [[ -t 0 ]] || return 0
+  title "Which kernel should boot by default?"
+  cat <<'MENU'
+  1  Fedora stock       Fedora's standard kernel for everyday use and compatibility.
+  2  CachyOS standard   BORE scheduler tuned for responsive desktops and gaming.
+  3  CachyOS LTS        Long-term support with BORE and fewer major version changes.
+  4  CachyOS RT-BORE    Real-time preemption for low-latency audio and timing-sensitive work.
+                         Check driver compatibility, especially with NVIDIA.
+
+  Fedora stays available in the boot menu with any CachyOS choice.
+MENU
+  while true; do
+    read -rp "  Kernel [2] (q to cancel): " answer || cancelled
+    case ${answer:-2} in
+      1) KERNEL_PKG=kernel; KERNEL_LABEL="Fedora stock" ;;
+      2) KERNEL_PKG=kernel-cachyos; KERNEL_LABEL="CachyOS standard" ;;
+      3) KERNEL_PKG=kernel-cachyos-lts; KERNEL_LABEL="CachyOS LTS" ;;
+      4) KERNEL_PKG=kernel-cachyos-rt; KERNEL_LABEL="CachyOS RT-BORE" ;;
+      q|Q) cancelled ;;
+      *) echo "  Enter 1, 2, 3 or 4."; continue ;;
+    esac
+    return 0
+  done
 }
 # After a kernel install, akmods builds the NVIDIA driver in the background; wait for it.
 wait_akmods() {
@@ -217,25 +244,27 @@ system_setup() {
   else
     warn "no NVIDIA GPU found: skipped the NVIDIA driver and NVIDIA tweaks"
   fi
-  if /lib64/ld-linux-x86-64.so.2 --help 2>/dev/null | grep -q 'x86-64-v3 (supported'; then
-    ok "CPU supports x86-64-v3 (needed by the CachyOS kernel)"
-  else
-    CACHY=false; warn "CPU does not support x86-64-v3: stayed on the Fedora kernel"
+  local level=x86-64-v3 previous
+  [[ $KERNEL_PKG == kernel-cachyos-lts ]] && level=x86-64-v2
+  if [[ $KERNEL_PKG != kernel ]] && ! /lib64/ld-linux-x86-64.so.2 --help 2>/dev/null | grep -q "$level (supported"; then
+    die "$KERNEL_LABEL requires $level. Run setup again and choose Fedora stock."
   fi
+  previous=$(sudo grubby --default-kernel)
+  [[ -f $previous ]] || die "Could not identify the previous boot kernel."
 
   step "Update Fedora (can take a while)"
   sudo dnf -y upgrade --refresh || die "the update failed. Check the internet connection and run this again."
   ok "up to date"
 
-  step "Software sources: RPM Fusion, CachyOS kernel"
+  step "Software sources"
   ensure_rpmfusion
   ok "RPM Fusion (free + nonfree)"
-  if $CACHY; then
+  if [[ $KERNEL_PKG != kernel ]]; then
     dnf copr --help &>/dev/null || sudo dnf -y install dnf5-plugins &>/dev/null
     if sudo dnf -y copr enable bieszczaders/kernel-cachyos &>/dev/null; then
       ok "COPR bieszczaders/kernel-cachyos"
     else
-      CACHY=false; warn "could not add the CachyOS kernel COPR: stayed on the Fedora kernel"
+      die "Could not enable the CachyOS kernel COPR."
     fi
   fi
 
@@ -256,15 +285,13 @@ system_setup() {
     cuda_setup
   fi
 
-  if $CACHY; then
-    step "CachyOS kernel"
-    if sudo dnf -y install kernel-cachyos kernel-cachyos-devel-matched; then
-      ok "$(newest_cachyos)"
-      # The CachyOS COPR asks for this on SELinux systems (same as the original PC).
-      sudo setsebool -P domain_kernel_load_modules on && ok "SELinux: domain_kernel_load_modules on"
-    else
-      CACHY=false; warn "the CachyOS kernel failed to install: stayed on the Fedora kernel"
-    fi
+  step "Install $KERNEL_LABEL"
+  if ! sudo dnf -y install "$KERNEL_PKG" "$KERNEL_PKG-devel-matched"; then
+    sudo grubby --set-default "$previous" || warn "Check the boot default before restarting"
+    die "Could not install $KERNEL_LABEL and its matching development files."
+  fi
+  if [[ $KERNEL_PKG != kernel ]]; then
+    sudo setsebool -P domain_kernel_load_modules on && ok "SELinux: domain_kernel_load_modules on"
   fi
 
   if $HAVE_NVIDIA; then
@@ -285,26 +312,20 @@ system_setup() {
     done
   fi
 
-  if $CACHY; then
-    step "Boot the CachyOS kernel by default"
-    local ck; ck=$(newest_cachyos)
-    if $HAVE_NVIDIA && ! modinfo -k "$ck" nvidia &>/dev/null; then
-      warn "kept the Fedora kernel as default: the NVIDIA driver did not build for CachyOS $ck"
-    else
-      # Fedora makes every newly installed kernel the default, so a Fedora kernel update would
-      # quietly switch back to the stock kernel. This hook runs after that and re-picks CachyOS.
-      sudo tee /etc/kernel/install.d/99-prefer-cachyos.install >/dev/null <<'EOF'
-#!/usr/bin/bash
-# Managed by pc-setup/setup.sh: keep the newest CachyOS kernel as the default boot entry.
-[[ $1 == add || $1 == remove ]] || exit 0
-newest=$(ls -1 /boot/vmlinuz-*cachyos* 2>/dev/null | sort -V | tail -1)
-[[ -n $newest ]] && grubby --set-default "$newest" >/dev/null 2>&1
-exit 0
-EOF
-      sudo chmod 755 /etc/kernel/install.d/99-prefer-cachyos.install
-      sudo grubby --set-default "/boot/vmlinuz-$ck" >/dev/null \
-        && ok "default: $ck (the Fedora kernel is still in the boot menu)"
-    fi
+  step "Boot $KERNEL_LABEL by default"
+  local selected preference=/etc/kernel/install.d/99-prefer-cachyos.install
+  selected=$(newest_kernel "$KERNEL_PKG")
+  if [[ -z $selected || ! -f /boot/vmlinuz-$selected ]] ||
+     { $HAVE_NVIDIA && ! modinfo -k "$selected" nvidia &>/dev/null; }; then
+    sudo grubby --set-default "$previous" || warn "Check the boot default before restarting"
+    die "Missing boot image or NVIDIA driver for $KERNEL_LABEL ($selected). Check the build log."
+  fi
+  sudo grubby --set-default "/boot/vmlinuz-$selected" || die "Could not select $selected"
+  ok "default: $selected"
+  # Replace the previous standard-only hook, including when switching back to Fedora.
+  if ! sed "s/@PACKAGE@/$KERNEL_PKG/" "$FILES/99-prefer-cachyos.install" |
+       sudo install -Dm755 /dev/stdin "$preference"; then
+    warn "Could not save your kernel preference for future updates"
   fi
 
   step "Kernel options (active after reboot)"
@@ -324,14 +345,16 @@ EOF
     # Include the running kernel even if this setup just upgraded Fedora.
     while read -r version; do
       [[ -n $version ]] || continue
-      if ! grep -qx CONFIG_PREEMPT_DYNAMIC=y "/boot/config-$version"; then
+      if grep -qx CONFIG_PREEMPT_RT=y "/boot/config-$version"; then
+        ok "$version already uses real-time preemption"
+      elif ! grep -qx CONFIG_PREEMPT_DYNAMIC=y "/boot/config-$version"; then
         warn "Skipping full preemption for $version (dynamic preemption unavailable)"
       elif sudo "$hook" add "$version"; then
         ok "$version preempt=full"
       else
         warn "Could not verify full preemption for $version"
       fi
-    done < <({ uname -r; newest_cachyos; rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' kernel-core | sort -V | tail -1; } | sort -u)
+    done < <({ uname -r; newest_kernel "$KERNEL_PKG"; newest_kernel kernel; } | sort -u)
   else
     warn "Could not install the full preemption hook"
   fi
@@ -934,7 +957,7 @@ choose_parts() {
   ids+=(session)
   declare -A on=() none=() \
     name=([system]="System" [apps]="Apps" [desktop]="Desktop" [taskbar]="Taskbars" [session]="Login session") \
-    desc=([system]="Fedora updates, NVIDIA driver, CachyOS kernel, speed tuning"
+    desc=([system]="Fedora updates, NVIDIA driver, kernel choice, speed tuning"
           [apps]="you pick them next"
           [desktop]="theme, icons, cursor, wallpaper, Print key screenshots"
           [taskbar]="a taskbar on every monitor"
@@ -1029,7 +1052,7 @@ confirm_start() {
   [[ -t 0 ]] || return 0
   local id ans
   title "Ready to set up"
-  has system && echo "  ${C_O}•$C_0 System: updates, drivers, kernel, tuning"
+  has system && echo "  ${C_O}•$C_0 System: updates, drivers, $KERNEL_LABEL, tuning"
   if has apps; then
     echo "  ${C_O}•$C_0 ${#CHOSEN_APPS[@]} app(s)"
     for id in "${CHOSEN_APPS[@]}"; do echo "      $C_G${APP_NAME[$id]}$C_0"; done
@@ -1053,7 +1076,7 @@ finish() {
   if has system; then
     msg+=$'\n'$(cat <<'EOF'
 
-REBOOT NOW to start the CachyOS kernel and the NVIDIA driver.
+Reboot to start the selected kernel and load updated drivers.
 
 IN THE BIOS (Linux cannot change these; the biggest gains on a Ryzen). Names differ per brand:
   - RAM speed: turn on the memory profile: XMP / EXPO / DOCP / A-XMP -> Profile 1.
@@ -1064,7 +1087,7 @@ IN THE BIOS (Linux cannot change these; the biggest gains on a Ryzen). Names dif
   - Secure Boot: Disabled.
 
 CHECK AFTER THE REBOOT:
-  uname -r                                                   -> ends in .cachyos...x86_64
+  uname -r                                                   -> shows the running kernel version
   nvidia-smi                                                 -> shows your GPU
   cat /sys/devices/system/cpu/cpufreq/policy0/scaling_driver -> amd-pstate-epp is best
   udevadm info -e | grep CONFIGURED_SPEED                    -> your RAM's rated speed
@@ -1087,6 +1110,7 @@ if [[ $MODE == desktop || $MODE == taskbar ]] && ! $IN_CINNAMON; then
   die "run this from a terminal inside the Cinnamon desktop."
 fi
 choose_parts
+has system  && choose_kernel
 has apps    && choose_apps
 ask_git_identity
 has session && choose_session

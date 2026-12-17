@@ -13,11 +13,9 @@ with an **AMD Ryzen CPU** and an **NVIDIA GPU**. It works with any number of mon
   script moves to the right one once it exists. NVIDIA's driver packages from that repository
   are blocked, so the driver always stays RPM Fusion's. `nvcc` is on the PATH after the next
   login (`/etc/profile.d/cuda.sh`).
-- [CachyOS kernel](https://copr.fedorainfracloud.org/coprs/bieszczaders/kernel-cachyos/) as the default boot entry.
-  The Fedora kernel stays in the boot menu as a fallback. A small hook keeps CachyOS as the
-  default after Fedora kernel updates.
+- A [kernel choice](#kernel-choice) with a boot preference that persists across updates.
 - Kernel options `zswap.enabled=0 nmi_watchdog=0`
-- Full preemption (`preempt=full`) on the running and newest Fedora and CachyOS kernels.
+- Full preemption (`preempt=full`) on the running, stock and selected kernels when they support dynamic preemption.
   A kernel-install hook applies it to future dynamic-preemption kernels after installation.
   Reboot to activate the boot option.
 - Memory tuning (dirty-page limits, swappiness for zram, VFS cache)
@@ -126,6 +124,26 @@ Accessories, Steam in both Games and Internet). The fix is a small file per app 
 
    The menus use Ubuntu's colors: orange and warm gray on black.
 
+### Kernel choice
+
+Choose **System** or run `bash setup.sh system`. Pick one kernel before confirming setup.
+Press Enter for CachyOS standard. Runs without a terminal also use that default.
+
+| Choice | Package | When to use it |
+|---|---|---|
+| 1. Fedora stock | `kernel` | Fedora’s usual update cycle and broad driver compatibility. |
+| 2. CachyOS standard | `kernel-cachyos` | Everyday desktop use and gaming with the BORE scheduler. |
+| 3. CachyOS LTS | `kernel-cachyos-lts` | A long-term support branch with BORE and fewer major version changes. |
+| 4. CachyOS RT-BORE | `kernel-cachyos-rt` | Real-time preemption for timing-sensitive work such as live audio. Some external drivers may fail to build. |
+
+The [CachyOS Fedora packages](https://github.com/CachyOS/copr-linux-cachyos) require
+x86-64-v3 for standard and RT-BORE, or x86-64-v2 for LTS. Setup installs matching
+development files and checks for the NVIDIA module on NVIDIA systems. Keep the Fedora
+boot entry available for recovery. Rerun System to change the preferred kernel.
+This also reruns the system updates, drivers and tuning.
+
+### Running individual parts
+
 You can also run one part at a time:
 
 | Command | What it does |
@@ -218,7 +236,7 @@ Linux can't change these. Names differ per motherboard brand.
 ## Check after the reboot
 
 ```bash
-uname -r                                                    # ends in .cachyos...x86_64
+uname -r                                                    # check the running kernel version
 nvidia-smi                                                  # shows your GPU
 cat /sys/devices/system/cpu/cpufreq/policy0/scaling_driver  # amd-pstate-epp is best
 ```
