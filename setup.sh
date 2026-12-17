@@ -319,6 +319,23 @@ EOF
   fi
   ok "future kernels get them too"
 
+  local hook=/etc/kernel/install.d/99-full-preempt.install version
+  if sudo install -Dm755 "$FILES/99-full-preempt.install" "$hook"; then
+    # Include the running kernel even if this setup just upgraded Fedora.
+    while read -r version; do
+      [[ -n $version ]] || continue
+      if ! grep -qx CONFIG_PREEMPT_DYNAMIC=y "/boot/config-$version"; then
+        warn "Skipping full preemption for $version (dynamic preemption unavailable)"
+      elif sudo "$hook" add "$version"; then
+        ok "$version preempt=full"
+      else
+        warn "Could not verify full preemption for $version"
+      fi
+    done < <({ uname -r; newest_cachyos; rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' kernel-core | sort -V | tail -1; } | sort -u)
+  else
+    warn "Could not install the full preemption hook"
+  fi
+
   step "Turn off services that do nothing on a gaming desktop"
   local s
   for s in intel_lpmd nvidia-powerd stratisd ModemManager iscsi-onboot iscsi-starter \
@@ -442,13 +459,13 @@ EOF
     ok "GPU minimum clock service (starts at every boot)"
   fi
 
-  step "Power profile: Performance"
+  step "Power profile: latency-performance"
   sudo systemctl enable --now tuned.service tuned-ppd.service &>/dev/null
   gdbus call --system --dest net.hadess.PowerProfiles --object-path /net/hadess/PowerProfiles \
     --method org.freedesktop.DBus.Properties.Set net.hadess.PowerProfiles ActiveProfile "<'performance'>" &>/dev/null
   sleep 2
-  tuned-adm active 2>/dev/null | grep -q throughput-performance || sudo tuned-adm profile throughput-performance
-  if tuned-adm active 2>/dev/null | grep -q throughput-performance; then ok "throughput-performance"; else warn "could not set the Performance profile"; fi
+  tuned-adm active 2>/dev/null | grep -q latency-performance || sudo tuned-adm profile latency-performance
+  if tuned-adm active 2>/dev/null | grep -q latency-performance; then ok "latency-performance"; else warn "could not set latency-performance"; fi
 }
 
 # ==========================================================================================

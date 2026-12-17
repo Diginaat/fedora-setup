@@ -1,0 +1,12 @@
+#!/usr/bin/bash
+# Run after the boot entry is created. Leave rescue and fixed-preemption kernels alone.
+[[ $1 == add ]] || exit 0
+case "$2" in
+    0-rescue-*|*/*) exit 0 ;;
+    *cachyos*|*.fc[0-9]*) ;;
+    *) exit 0 ;;
+esac
+image="/boot/vmlinuz-$2"
+grep -qx CONFIG_PREEMPT_DYNAMIC=y "/boot/config-$2" || exit 0
+grubby --update-kernel="$image" --args=preempt=full || exit 1
+grubby --info="$image" | grep -Eq '^args="([^ ]+ )*preempt=full( |")'

@@ -17,12 +17,15 @@ with an **AMD Ryzen CPU** and an **NVIDIA GPU**. It works with any number of mon
   The Fedora kernel stays in the boot menu as a fallback. A small hook keeps CachyOS as the
   default after Fedora kernel updates.
 - Kernel options `zswap.enabled=0 nmi_watchdog=0`
+- Full preemption (`preempt=full`) on the running and newest Fedora and CachyOS kernels.
+  A kernel-install hook applies it to future dynamic-preemption kernels after installation.
+  Reboot to activate the boot option.
 - Memory tuning (dirty-page limits, swappiness for zram, VFS cache)
 - `kyber` I/O scheduler for NVMe, `noatime` on btrfs
 - CPU frequency fallback (`acpi-cpufreq`) when the BIOS has CPPC turned off
 - NVIDIA: OpenGL settings for smooth window dragging, a 12 GB shader cache, a minimum GPU clock,
   and PowerMizer "Prefer Maximum Performance"
-- "Performance" power profile (tuned `throughput-performance`)
+- TuneD `latency-performance` profile for lower wake-up latency at higher idle power
 - Turns off services a gaming desktop doesn't use
 
 **Apps** (you pick them by category; see [Adding an app](#adding-an-app))
